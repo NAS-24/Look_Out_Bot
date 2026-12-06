@@ -3,11 +3,12 @@ Look Out - DOM Sanitization
 Strips noisy HTML tags to prevent false-positive diffs.
 """
 from bs4 import BeautifulSoup
+import re
 
 def sanitize_html(raw_html: str) -> str:
     """
     Takes raw HTML, rips out irrelevant structural tags, 
-    and returns a clean, space-separated text string.
+    normalizes whitespace, and returns a clean, space-separated text string.
     """
     if not raw_html:
         return ""
@@ -27,5 +28,8 @@ def sanitize_html(raw_html: str) -> str:
     # Extract whatever text is left, joining it with a single space.
     # strip=True removes leading/trailing whitespace.
     clean_text = soup.get_text(separator=" ", strip=True)
+    
+    # Normalize internal whitespace sequences into a single clean space
+    clean_text = re.sub(r'\s+', ' ', clean_text)
 
     return clean_text
