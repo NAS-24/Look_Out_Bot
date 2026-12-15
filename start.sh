@@ -2,13 +2,13 @@
 set -euo pipefail
 
 APP_PORT="${PORT:-10000}"
-HTTP_PID=""
+API_PID=""
 BOT_PID=""
 ENGINE_PID=""
 
 cleanup() {
   echo "Shutting down Look Out processes..."
-  for pid in "$HTTP_PID" "$BOT_PID" "$ENGINE_PID"; do
+  for pid in "$API_PID" "$BOT_PID" "$ENGINE_PID"; do
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
       kill "$pid" 2>/dev/null || true
     fi
@@ -18,10 +18,10 @@ cleanup() {
 
 trap cleanup SIGINT SIGTERM EXIT
 
-start_http() {
-  echo "Starting health check server on port $APP_PORT..."
-  python -m http.server "$APP_PORT" >/dev/null 2>&1 &
-  HTTP_PID=$!
+start_api() {
+  echo "Starting Look Out FastAPI server on port $APP_PORT..."
+  uvicorn api:app --host 0.0.0.0 --port "$APP_PORT" &
+  API_PID=$!
 }
 
 start_bot() {
@@ -36,14 +36,15 @@ start_engine() {
   ENGINE_PID=$!
 }
 
-start_http
+start_api
 start_bot
 start_engine
 
 while true; do
-  if [ -n "$HTTP_PID" ] && ! kill -0 "$HTTP_PID" 2>/dev/null; then
-    echo "Health server exited; restarting..."
-    start_http
+  if [ -n "$API_PID" ] && ! kill -0 "$API_PID" 2>/dev/null; then
+    echo "FastAPI server exited; restarting in 3s..."
+    sleep 3
+    start_api
   fi
 
   if [ -n "$BOT_PID" ] && ! kill -0 "$BOT_PID" 2>/dev/null; then
