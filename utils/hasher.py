@@ -4,12 +4,12 @@ Generates digital fingerprints for text comparison.
 """
 import hashlib
 
-def generate_hash(text: str) -> str:
+
+def generate_hash(text: str | None) -> str:
     """
     Takes a string of text and returns a 64-character SHA-256 hash.
     """
-    if not text:
+    if not text or not isinstance(text, str):
         return ""
-    
-    # Text must be encoded into bytes before hashing
-    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()

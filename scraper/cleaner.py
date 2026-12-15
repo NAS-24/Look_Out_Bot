@@ -2,34 +2,41 @@
 Look Out - DOM Sanitization
 Strips noisy HTML tags to prevent false-positive diffs.
 """
-from bs4 import BeautifulSoup
 import re
+from bs4 import BeautifulSoup
 
-def sanitize_html(raw_html: str) -> str:
+MAX_RAW_HTML_CHARS = 2_000_000  # ~2 MB text cap to protect memory on huge pages
+
+NOISY_TAGS = [
+    "script", "style", "noscript", "nav", "footer", "aside",
+    "header", "svg", "form", "meta", "link", "iframe", "path",
+]
+
+
+def sanitize_html(raw_html: str | None) -> str:
     """
-    Takes raw HTML, rips out irrelevant structural tags, 
+    Takes raw HTML, rips out irrelevant structural tags while keeping button text,
     normalizes whitespace, and returns a clean, space-separated text string.
     """
-    if not raw_html:
+    if not raw_html or not isinstance(raw_html, str):
         return ""
 
-    soup = BeautifulSoup(raw_html, "html.parser")
+    bounded_html = raw_html[:MAX_RAW_HTML_CHARS]
+    soup = BeautifulSoup(bounded_html, "html.parser")
 
-    # These tags change frequently but have zero meaning to our prompt
-    noisy_tags = [
-        "script", "style", "noscript", "nav", "footer", "aside", 
-        "header", "svg", "button", "form", "meta", "link", "iframe", "path"
-    ]
+    # Preserve visible button text (e.g. "Add to cart", "Notify me", "Apply now")
+    # by unwrapping the <button> tag rather than destroying its contents.
+    for button in soup.find_all("button"):
+        button.unwrap()
 
-    # Decompose completely destroys the tag and its contents from the DOM
-    for tag in soup(noisy_tags):
+    # Remove hidden elements and noisy structural tags that don't represent page state.
+    for hidden in soup.find_all(attrs={"hidden": True}):
+        hidden.decompose()
+
+    for tag in soup(NOISY_TAGS):
         tag.decompose()
 
-    # Extract whatever text is left, joining it with a single space.
-    # strip=True removes leading/trailing whitespace.
     clean_text = soup.get_text(separator=" ", strip=True)
-    
-    # Normalize internal whitespace sequences into a single clean space
-    clean_text = re.sub(r'\s+', ' ', clean_text)
+    clean_text = re.sub(r"\s+", " ", clean_text)
 
-    return clean_text
+    return clean_text.strip()

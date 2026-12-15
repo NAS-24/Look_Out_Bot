@@ -1,6 +1,11 @@
 # 1. Use a lightweight Python/Linux base image
 FROM python:3.11-slim
 
+# Prevent .pyc clutter and ensure unbuffered stdout/stderr logs in containers
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app
+
 # 2. Set the working directory inside the container
 WORKDIR /app
 
@@ -10,14 +15,18 @@ COPY requirements.txt .
 # 4. Install the Python libraries
 RUN pip install --no-cache-dir -r requirements.txt
 
-# 5. CRITICAL: Install Playwright's specific browser and Linux system dependencies
+# 5. Install Playwright's Chromium browser and Linux system dependencies
 RUN playwright install --with-deps chromium
 
-# 6. Copy all your code into the container
+# 6. Copy all application code into the container
 COPY . .
 
-# 7. Make the bash script executable
-RUN chmod +x start.sh
+# 7. Normalize line endings on start.sh and make it executable
+RUN sed -i 's/\r$//' start.sh && chmod +x start.sh
 
-# 8. Tell Docker what to run when the container starts
+# 8. Run as a non-root user for better container security
+RUN useradd -m -u 10001 appuser && chown -R appuser:appuser /app
+USER appuser
+
+# 9. Start the service
 CMD ["./start.sh"]

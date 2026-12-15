@@ -2,68 +2,176 @@
 Look Out - Headless Extraction Engine
 Uses Playwright to render JavaScript and pull raw DOM content.
 """
-from playwright.sync_api import sync_playwright
+import ipaddress
+import socket
 import time
+from urllib.parse import urlparse
+
+from playwright.sync_api import sync_playwright
+
+BLOCKED_RESOURCE_TYPES = {"image", "media", "font", "stylesheet"}
+DNS_CACHE_TTL_SECONDS = 60.0
+_DNS_CACHE: dict[str, tuple[float, set[str]]] = {}
+
+
+def _is_blocked_ip(ip_str: str) -> bool:
+    """Returns True if an IP address is loopback, private, link-local, multicast, or reserved."""
+    try:
+        ip_obj = ipaddress.ip_address(ip_str.split("%", 1)[0])
+    except ValueError:
+        return True
+
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+        ip_obj = ip_obj.ipv4_mapped
+
+    return (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def _resolve_public_ips(hostname: str) -> set[str]:
+    """Resolves hostname to IP strings using a short TTL cache."""
+    now = time.monotonic()
+    cached = _DNS_CACHE.get(hostname)
+    if cached and cached[0] > now:
+        return cached[1]
+
+    addr_info = socket.getaddrinfo(hostname, None, proto=socket.IPPROTO_TCP)
+    resolved_ips = {item[4][0] for item in addr_info if item and item[4]}
+    _DNS_CACHE[hostname] = (now + DNS_CACHE_TTL_SECONDS, resolved_ips)
+    return resolved_ips
+
+
+def _is_safe_navigation_url(target_url: str) -> bool:
+    """Validates that a URL uses http/https and resolves only to public IP addresses."""
+    parsed = urlparse(target_url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+
+    hostname = (parsed.hostname or "").strip().rstrip(".").lower()
+    if not hostname or hostname == "localhost" or hostname.endswith(".localhost"):
+        return False
+
+    try:
+        literal_ip = ipaddress.ip_address(hostname)
+        return not _is_blocked_ip(str(literal_ip))
+    except ValueError:
+        pass
+
+    try:
+        resolved_ips = _resolve_public_ips(hostname)
+    except socket.gaierror:
+        return False
+
+    if not resolved_ips:
+        return False
+
+    return all(not _is_blocked_ip(ip_str) for ip_str in resolved_ips)
+
+
+def _handle_route(route):
+    """Blocks requests targeting non-public IPs/schemes and skips heavy non-essential assets."""
+    request = route.request
+    if not _is_safe_navigation_url(request.url):
+        print(f"  -> Scraper Security: Blocked navigation/request to disallowed URL: {request.url}")
+        route.abort("failed")
+        return
+
+    if request.resource_type in BLOCKED_RESOURCE_TYPES:
+        route.abort("aborted")
+        return
+
+    route.continue_()
+
 
 def fetch_html(url: str, max_retries: int = 2) -> str:
     """
     Fetches the HTML of a page using a headless browser.
-    Includes built-in retries and strict HTTP status validation to prevent error-page scraping.
+    Includes built-in retries, egress/redirect checks, container flags, and HTTP status validation.
     """
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        
-        # Spoofing a standard Windows Chrome user
-        context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            viewport={"width": 1920, "height": 1080}
-        )
-        page = context.new_page()
+    if not _is_safe_navigation_url(url):
+        print(f"  -> Scraper Security: Rejected unsafe target URL before launch: {url}")
+        return ""
 
-        raw_html = ""
-        
-        for attempt in range(max_retries + 1):
-            try:
-                # domcontentloaded is safer and faster.
-                response = page.goto(url, wait_until="domcontentloaded", timeout=45000)
-                
-                # --- WEAK LINK FIXED: THE HTTP ERROR TRAP ---
-                # Playwright doesn't throw an error for 404s/503s. We must check manually.
-                if response and response.status >= 400:
-                    print(f"  -> Scraper Warning: Target returned HTTP {response.status} (Attempt {attempt + 1})")
-                    if attempt < max_retries:
-                        time.sleep(3) # Wait and try again (fixes temporary 503 outages)
-                        continue
-                    else:
-                        print("  -> Scraper Error: Max retries reached on HTTP error.")
-                        raw_html = "" # Return empty string so main.py skips it safely
+    raw_html = ""
+    browser = None
+    context = None
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=[
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                ],
+            )
+            context = browser.new_context(
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                ),
+                viewport={"width": 1920, "height": 1080},
+            )
+            context.route("**/*", _handle_route)
+            page = context.new_page()
+            page.set_default_timeout(45000)
+
+            for attempt in range(max_retries + 1):
+                try:
+                    response = page.goto(url, wait_until="domcontentloaded", timeout=45000)
+
+                    if response and response.status >= 400:
+                        status = response.status
+                        print(f"  -> Scraper Warning: Target returned HTTP {status} (Attempt {attempt + 1})")
+                        retryable = status == 429 or status >= 500
+                        if retryable and attempt < max_retries:
+                            time.sleep(3 * (attempt + 1))
+                            continue
+                        print("  -> Scraper Error: Stopping on non-retryable or exhausted HTTP error.")
+                        raw_html = ""
                         break
-                
-                # Force a hard 3-second wait to let React/Next.js paint the text on the screen
-                page.wait_for_timeout(3000)
-                raw_html = page.content()
-                raw_lower = raw_html.lower()
-                
-                # HTTP 200 Interstitial & Phrase Check
-                if len(raw_html) < 500 or "click the button below to continue shopping" in raw_lower or "not a robot" in raw_lower:
-                    print(f"  -> Scraper Warning: Interstitial or bot-check detected (Attempt {attempt + 1})")
-                    if attempt < max_retries:
-                        time.sleep(3)
-                        continue
-                    else:
+
+                    page.wait_for_timeout(3000)
+                    raw_html = page.content()
+                    raw_lower = raw_html.lower()
+
+                    if (
+                        len(raw_html) < 500
+                        or "click the button below to continue shopping" in raw_lower
+                        or "not a robot" in raw_lower
+                    ):
+                        print(f"  -> Scraper Warning: Interstitial or bot-check detected (Attempt {attempt + 1})")
+                        if attempt < max_retries:
+                            time.sleep(3 * (attempt + 1))
+                            continue
                         print("  -> Scraper Error: Max retries reached on interstitial.")
-                        raw_html = "" # Return empty so main.py handles it as a failure
+                        raw_html = ""
                         break
-                
-                break 
-                
-            except Exception as e:
-                print(f"  -> Engine Exception: Failed to fetch {url}. Reason: {e} (Attempt {attempt + 1})")
-                if attempt < max_retries:
-                    time.sleep(3)
-                else:
-                    raw_html = ""
+
                     break
-                    
-        browser.close()
-        return raw_html
+
+                except Exception as exc:
+                    print(f"  -> Engine Exception: Failed to fetch {url}. Reason: {exc} (Attempt {attempt + 1})")
+                    if attempt < max_retries:
+                        time.sleep(3 * (attempt + 1))
+                    else:
+                        raw_html = ""
+                        break
+    finally:
+        for closer in (
+            lambda: context.close() if context else None,
+            lambda: browser.close() if browser else None,
+        ):
+            try:
+                closer()
+            except Exception:
+                pass
+
+    return raw_html
