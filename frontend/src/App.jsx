@@ -2005,25 +2005,6 @@ export default function App() {
                     />
                   </div>
 
-                  <div className="space-y-3 pb-4 border-b border-white/[0.07]">
-                    <div className="flex items-center justify-between">
-                      <label className="text-sm font-semibold text-white">Email Alerts</label>
-                      <input
-                        type="checkbox"
-                        checked={Boolean(settings.email_enabled)}
-                        onChange={(e) => handleToggleChannel('email_enabled', e.target.checked)}
-                        className="w-4 h-4 accent-[#F48225]"
-                      />
-                    </div>
-                    <input
-                      type="email"
-                      value={settings.email || ''}
-                      onChange={(e) => setSettings({ ...settings, email: e.target.value })}
-                      placeholder="alerts@example.com"
-                      className="w-full bg-[#111113] border border-white/[0.08] focus:border-[#F48225] rounded-lg px-3.5 py-2 text-sm text-white focus:outline-none"
-                    />
-                  </div>
-
                   <div className="flex justify-end">
 
                     <button
