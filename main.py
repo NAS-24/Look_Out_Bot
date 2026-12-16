@@ -64,9 +64,49 @@ def send_telegram_message(chat_id: int, text: str) -> bool:
 
 
 def send_email_alert(to_email: str, subject: str, body: str) -> bool:
-    """Sends alert email via SMTP."""
+    """Sends alert email via Resend HTTPS API (when RESEND_API_KEY is set) or SMTP."""
     if not to_email:
         return False
+
+    from_email = (
+        getattr(config, "SMTP_FROM", None)
+        or os.getenv("SMTP_FROM")
+        or getattr(config, "RESEND_FROM", None)
+        or os.getenv("RESEND_FROM")
+        or getattr(config, "FROM_EMAIL", None)
+        or os.getenv("FROM_EMAIL")
+        or getattr(config, "SMTP_USER", None)
+        or os.getenv("SMTP_USER")
+        or "Look Out <noreply@trylookout.app>"
+    ).strip()
+
+    resend_api_key = (
+        getattr(config, "RESEND_API_KEY", None)
+        or os.getenv("RESEND_API_KEY")
+        or ""
+    ).strip()
+
+    if resend_api_key:
+        try:
+            resp = requests.post(
+                "https://api.resend.com/emails",
+                headers={
+                    "Authorization": f"Bearer {resend_api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "from": from_email,
+                    "to": [to_email],
+                    "subject": subject,
+                    "text": body,
+                },
+                timeout=10,
+            )
+            resp.raise_for_status()
+            return True
+        except Exception as e:
+            print(f"  -> ERROR: Failed to send email via Resend API: {e}")
+            return False
 
     smtp_host = getattr(config, "SMTP_HOST", None) or os.getenv("SMTP_HOST")
     smtp_port = int(getattr(config, "SMTP_PORT", None) or os.getenv("SMTP_PORT", "587"))
@@ -77,20 +117,13 @@ def send_email_alert(to_email: str, subject: str, body: str) -> bool:
         or getattr(config, "SMTP_PASS", None)
         or os.getenv("SMTP_PASS")
     )
-    from_email = (
-        getattr(config, "SMTP_FROM", None)
-        or os.getenv("SMTP_FROM")
-        or getattr(config, "FROM_EMAIL", None)
-        or os.getenv("FROM_EMAIL")
-        or smtp_user
-    )
     use_tls = _parse_bool(
         getattr(config, "SMTP_TLS", None) if getattr(config, "SMTP_TLS", None) is not None else os.getenv("SMTP_TLS"),
         default=True,
     )
 
     if not smtp_host or not from_email:
-        print("  -> INFO: Email delivery skipped (SMTP not configured).")
+        print("  -> INFO: Email delivery skipped (Resend/SMTP not configured).")
         return False
 
     try:
@@ -110,6 +143,7 @@ def send_email_alert(to_email: str, subject: str, body: str) -> bool:
     except Exception as e:
         print(f"  -> ERROR: Failed to send SMTP email: {e}")
         return False
+
 
 
 def send_sms_alert(phone_number: str, text: str) -> bool:

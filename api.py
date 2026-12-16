@@ -339,10 +339,61 @@ def _is_production_mode() -> bool:
 
 def _send_otp_delivery(email: str, code: str, expires_at: datetime.datetime):
     """
-    Delivers the login OTP via configured webhook or SMTP.
+    Delivers the login OTP via Resend HTTPS API, webhook, or SMTP.
     Raises RuntimeError if delivery fails or is unconfigured in production.
     """
     is_prod = _is_production_mode()
+
+    resend_api_key = (
+        getattr(config, "RESEND_API_KEY", None)
+        or os.getenv("RESEND_API_KEY")
+        or ""
+    ).strip()
+    resend_from = (
+        getattr(config, "SMTP_FROM", None)
+        or os.getenv("SMTP_FROM")
+        or getattr(config, "RESEND_FROM", None)
+        or os.getenv("RESEND_FROM")
+        or "Look Out <noreply@trylookout.app>"
+    ).strip()
+
+    if resend_api_key:
+        try:
+            payload = json.dumps({
+                "from": resend_from,
+                "to": [email],
+                "subject": "Your Look Out Login Code",
+                "text": (
+                    f"Your Look Out login code is: {code}\n"
+                    f"This code expires at {expires_at.isoformat()} UTC."
+                ),
+                "html": (
+                    f"<p>Your Look Out login code is: <strong>{code}</strong></p>"
+                    f"<p>This code expires at {expires_at.isoformat()} UTC.</p>"
+                ),
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                "https://api.resend.com/emails",
+                data=payload,
+                headers={
+                    "Authorization": f"Bearer {resend_api_key}",
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                if 200 <= resp.status < 300:
+                    return
+                raise RuntimeError(f"Resend API returned HTTP {resp.status}")
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="ignore")
+            print(f"Resend OTP delivery failed [{exc.code}]: {err_body}")
+            if is_prod:
+                raise RuntimeError("Failed to deliver OTP via Resend.") from exc
+        except Exception as exc:
+            print(f"Resend OTP delivery failed: {exc}")
+            if is_prod:
+                raise RuntimeError("Failed to deliver OTP via Resend.") from exc
 
     webhook_url = getattr(config, "OTP_WEBHOOK_URL", None) or os.getenv("OTP_WEBHOOK_URL")
     if webhook_url:
@@ -406,6 +457,7 @@ def _send_otp_delivery(email: str, code: str, expires_at: datetime.datetime):
         raise RuntimeError("Email delivery is not configured in production.")
 
     print(f"[DEV OTP] Email={email} Code={code} Expires={expires_at.isoformat()} UTC")
+
 
 
 def _extract_session_token(
