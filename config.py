@@ -44,14 +44,15 @@ TELEGRAM_BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip() or None
 TELEGRAM_BOT_USERNAME = (os.getenv("TELEGRAM_BOT_USERNAME") or "").strip().lstrip("@") or None
 ADMIN_TELEGRAM_CHAT_ID = (os.getenv("ADMIN_TELEGRAM_CHAT_ID") or "").strip() or None
 
-# 2. SMTP Settings
+# 2. Email / Resend & SMTP Settings
+RESEND_API_KEY = (os.getenv("RESEND_API_KEY") or "").strip() or None
 SMTP_HOST = (os.getenv("SMTP_HOST") or "").strip() or None
 SMTP_PORT = _get_int("SMTP_PORT", 587)
 SMTP_USER = (os.getenv("SMTP_USER") or "").strip() or None
 SMTP_PASSWORD = (os.getenv("SMTP_PASSWORD") or os.getenv("SMTP_PASS") or "").strip() or None
 SMTP_FROM = (
     (os.getenv("SMTP_FROM") or os.getenv("FROM_EMAIL") or "").strip()
-    or (f"Look Out <alerts@trylookout.app>" if IS_PRODUCTION else SMTP_USER)
+    or ("Look Out <alerts@trylookout.app>" if IS_PRODUCTION else SMTP_USER)
 )
 SMTP_TLS = _get_bool("SMTP_TLS", True)
 
@@ -106,8 +107,17 @@ def validate_production_config() -> None:
         missing.append("GROQ_API_KEY")
     if not TELEGRAM_BOT_TOKEN:
         missing.append("TELEGRAM_BOT_TOKEN")
-    if not SMTP_HOST or not SMTP_PASSWORD or not SMTP_FROM:
-        missing.append("SMTP_HOST / SMTP_PASSWORD / SMTP_FROM")
+
+    has_resend = bool(RESEND_API_KEY and SMTP_FROM)
+    has_smtp = bool(SMTP_HOST and SMTP_PASSWORD and SMTP_FROM)
+    if not (has_resend or has_smtp):
+        if not SMTP_FROM:
+            missing.append("SMTP_FROM")
+        if not RESEND_API_KEY:
+            if not SMTP_HOST:
+                missing.append("SMTP_HOST")
+            if not SMTP_PASSWORD:
+                missing.append("SMTP_PASSWORD")
 
     if missing:
         raise RuntimeError(
