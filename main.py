@@ -200,20 +200,14 @@ def dispatch_user_alerts(prompt: dict, plain_text: str, subject: str = "Look Out
         if sent:
             delivered = True
 
-    if settings.get("sms_enabled") and settings.get("phone_number"):
-        sent = send_sms_alert(settings["phone_number"], plain_text)
-        create_alert(user_id, prompt_id, "sms", alert_summary, sent)
-        if sent:
-            delivered = True
-
     if not delivered and not any([
         settings.get("telegram_enabled"),
         settings.get("email_enabled"),
-        settings.get("sms_enabled"),
     ]):
         print("  -> INFO: No alert channels enabled for this user.")
 
     return delivered
+
 
 
 def pause_prompt_in_db(prompt_id: int, user_id: int):

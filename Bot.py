@@ -41,7 +41,6 @@ from database.manager import (
     resume_prompt,
     trigger_watch_now,
     update_user_notification_settings,
-    update_watch_schedule,
 )
 from intelligence.evaluator import extract_watch_parameters
 from intelligence.guard import validate_and_format_intent
@@ -261,47 +260,6 @@ async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Could not find a watch with that ID belonging to you.")
 
 
-async def schedule_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Updates active time window/timezone for a watch: /schedule <id> <HH:MM> <HH:MM> [timezone]."""
-    telegram_id = update.message.from_user.id
-    user_id = await asyncio.to_thread(get_or_create_user, telegram_id)
-
-    if len(context.args) < 3:
-        await update.message.reply_text(
-            "Usage: /schedule <ID> <START_HH:MM> <END_HH:MM> [TIMEZONE]\n"
-            "Example: /schedule 2 09:00 18:00 Asia/Kolkata"
-        )
-        return
-
-    try:
-        prompt_id = int(context.args[0])
-    except ValueError:
-        await update.message.reply_text("The ID must be a number.")
-        return
-
-    start_time = context.args[1]
-    end_time = context.args[2]
-    tz = context.args[3] if len(context.args) >= 4 else None
-
-    try:
-        updated = await asyncio.to_thread(
-            update_watch_schedule, user_id, prompt_id, start_time, end_time, tz
-        )
-    except ValueError as exc:
-        await update.message.reply_text(f"Invalid schedule input: {exc}")
-        return
-
-    if updated:
-        trigger_daemon_wake()
-        await update.message.reply_text(
-            f"Watch #{prompt_id} schedule updated to {start_time} - {end_time}"
-            + (f" ({tz})" if tz else "")
-            + "."
-        )
-    else:
-        await update.message.reply_text("Could not find a watch with that ID belonging to you.")
-
-
 async def history_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Shows recent scan history entries for a watch ID: /history <id>."""
     telegram_id = update.message.from_user.id
@@ -376,7 +334,7 @@ async def list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Window: {win} | Next: {p.get('next_scrape_at')}\n\n"
         )
 
-    msg += "Commands: /scan <ID>, /pause <ID>, /resume <ID>, /delete <ID>, /schedule <ID> ..."
+    msg += "Commands: /scan <ID>, /pause <ID>, /resume <ID>, /delete <ID>"
     await _send_chunked(update, msg)
 
 
@@ -440,7 +398,7 @@ async def clear_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def alerts_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Views or updates opt-in notification channels (telegram, gmail, sms)."""
+    """Views or updates opt-in notification channels (telegram, gmail)."""
     telegram_id = update.message.from_user.id
     user_id = await asyncio.to_thread(get_or_create_user, telegram_id)
 
@@ -459,22 +417,16 @@ async def alerts_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await asyncio.to_thread(
                 update_user_notification_settings, user_id, email=email_val, email_enabled=enabled
             )
-        elif channel == "sms":
-            phone_val = context.args[2] if len(context.args) >= 3 else None
-            await asyncio.to_thread(
-                update_user_notification_settings, user_id, phone_number=phone_val, sms_enabled=enabled
-            )
         else:
-            await update.message.reply_text("Supported channels: telegram, gmail, sms")
+            await update.message.reply_text("Supported channels: telegram, gmail")
             return
 
     settings = await asyncio.to_thread(get_user_notification_settings, user_id) or {}
     await update.message.reply_text(
         "Opt-In Alert Channels:\n"
         f"- Telegram: {'ON' if settings.get('telegram_enabled') else 'OFF'}\n"
-        f"- Gmail: {'ON' if settings.get('email_enabled') else 'OFF'} ({settings.get('email') or 'not set'})\n"
-        f"- SMS: {'ON' if settings.get('sms_enabled') else 'OFF'} ({settings.get('phone_number') or 'not set'})\n\n"
-        "Toggle with: /alerts <telegram|gmail|sms> <on|off> [email_or_phone]"
+        f"- Gmail: {'ON' if settings.get('email_enabled') else 'OFF'} ({settings.get('email') or 'not set'})\n\n"
+        "Toggle with: /alerts <telegram|gmail> <on|off> [email]"
     )
 
 
@@ -505,13 +457,12 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Command Reference:\n"
         "/list - View all your watches, windows, and next scan times.\n"
         "/scan <ID> - Trigger an immediate scan for a watch.\n"
-        "/schedule <ID> <START> <END> [TZ] - Update active window.\n"
         "/history <ID> - View recent scan history for a watch.\n"
         "/pause [ID] - Pause one watch by ID, or all watches.\n"
         "/resume <ID> - Reactivate a paused watch.\n"
         "/delete <ID> - Permanently delete one watch.\n"
         "/clear - Permanently wipe all your watches and history.\n"
-        "/alerts - View or toggle opt-in Telegram, Gmail, and SMS channels.\n"
+        "/alerts - View or toggle opt-in Telegram and Gmail channels.\n"
         "/issue <text> - Report an issue to the developer.\n"
         "/help - Show this manual."
     )
@@ -544,7 +495,6 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("cancel", cancel_command))
     app.add_handler(CommandHandler("scan", scan_command))
-    app.add_handler(CommandHandler("schedule", schedule_command))
     app.add_handler(CommandHandler("history", history_command))
     app.add_handler(CommandHandler("pause", pause_command))
     app.add_handler(CommandHandler("list", list_command))

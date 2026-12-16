@@ -171,9 +171,7 @@ class NotificationSettingsRequest(BaseModel):
     email: Optional[str] = None
     email_verified: Optional[bool] = None
     email_enabled: Optional[bool] = None
-    phone_number: Optional[str] = None
-    phone_verified: Optional[bool] = None
-    sms_enabled: Optional[bool] = None
+
 
 
 class IssueCreateRequest(BaseModel):
@@ -289,9 +287,6 @@ def _shape_notification_settings(settings: dict) -> dict:
     email = settings.get("email")
     email_verified = bool(settings.get("email_verified"))
     email_enabled = bool(settings.get("email_enabled"))
-    phone_number = settings.get("phone_number")
-    phone_verified = bool(settings.get("phone_verified"))
-    sms_enabled = bool(settings.get("sms_enabled"))
 
     shaped = dict(settings)
     shaped.update({
@@ -299,8 +294,6 @@ def _shape_notification_settings(settings: dict) -> dict:
         "telegram_enabled": telegram_enabled,
         "email_verified": email_verified,
         "email_enabled": email_enabled,
-        "phone_verified": phone_verified,
-        "sms_enabled": sms_enabled,
         "channels": {
             "telegram": {
                 "enabled": telegram_enabled,
@@ -314,15 +307,10 @@ def _shape_notification_settings(settings: dict) -> dict:
                 "ready": bool(email) and email_enabled,
                 "address": email,
             },
-            "sms": {
-                "enabled": sms_enabled,
-                "verified": phone_verified,
-                "ready": bool(phone_number) and sms_enabled,
-                "phone_number": phone_number,
-            },
         },
     })
     return shaped
+
 
 
 def _is_production_mode() -> bool:
@@ -616,9 +604,9 @@ def get_me(current_user: dict = Depends(get_current_user)):
             "telegram_linked": current_user.get("telegram_id") is not None,
             "telegram_enabled": bool(current_user.get("telegram_enabled")),
             "email_enabled": bool(current_user.get("email_enabled")),
-            "sms_enabled": bool(current_user.get("sms_enabled")),
         },
     }
+
 
 
 @app.post("/auth/logout")
@@ -970,13 +958,11 @@ def patch_notification_settings(
         email=payload.email,
         email_verified=payload.email_verified,
         email_enabled=payload.email_enabled,
-        phone_number=payload.phone_number,
-        phone_verified=payload.phone_verified,
-        sms_enabled=payload.sms_enabled,
     )
     if not updated:
         raise HTTPException(status_code=404, detail="User settings not found.")
     return _shape_notification_settings(updated)
+
 
 
 @app.post("/issues")

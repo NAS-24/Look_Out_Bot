@@ -1211,15 +1211,14 @@ def get_previous_text(prompt_id: int):
 # --- OPT-IN ALERT CHANNELS & ISSUE BOX FUNCTIONS ---
 
 def get_user_notification_settings(user_id: int):
-    """Fetches opt-in alert settings and contact info for Telegram, Gmail, and SMS."""
+    """Fetches opt-in alert settings and contact info for Telegram and Gmail."""
     conn = get_connection()
     try:
         cursor = conn.cursor(cursor_factory=RealDictCursor)
         cursor.execute("""
             SELECT id, telegram_id,
                    email, email_verified,
-                   phone_number, phone_verified,
-                   telegram_enabled, email_enabled, sms_enabled
+                   telegram_enabled, email_enabled
             FROM users
             WHERE id = %s
         """, (user_id,))
@@ -1233,16 +1232,13 @@ def update_user_notification_settings(user_id: int,
                                       telegram_enabled: bool = None,
                                       email: str = None,
                                       email_verified: bool = None,
-                                      email_enabled: bool = None,
-                                      phone_number: str = None,
-                                      phone_verified: bool = None,
-                                      sms_enabled: bool = None):
-    """Updates user-selected opt-in channels and resets stale verification when contact changes."""
+                                      email_enabled: bool = None):
+    """Updates user-selected opt-in channels and resets stale email verification when email changes."""
     conn = get_connection()
     try:
         cursor = conn.cursor(cursor_factory=RealDictCursor)
         cursor.execute("""
-            SELECT email, phone_number
+            SELECT email
             FROM users
             WHERE id = %s
             FOR UPDATE
@@ -1254,13 +1250,9 @@ def update_user_notification_settings(user_id: int,
 
         norm_email = _normalize_email(email) if email else None
         email_changed = norm_email is not None and norm_email != (current["email"] or "").lower()
-        phone_changed = phone_number is not None and phone_number != (current["phone_number"] or "")
 
         effective_email_verified = (
             0 if email_changed else (int(email_verified) if email_verified is not None else None)
-        )
-        effective_phone_verified = (
-            0 if phone_changed else (int(phone_verified) if phone_verified is not None else None)
         )
 
         cursor.execute("""
@@ -1268,21 +1260,15 @@ def update_user_notification_settings(user_id: int,
             SET telegram_enabled = COALESCE(%s, telegram_enabled),
                 email = COALESCE(%s, email),
                 email_verified = COALESCE(%s, email_verified),
-                email_enabled = COALESCE(%s, email_enabled),
-                phone_number = COALESCE(%s, phone_number),
-                phone_verified = COALESCE(%s, phone_verified),
-                sms_enabled = COALESCE(%s, sms_enabled)
+                email_enabled = COALESCE(%s, email_enabled)
             WHERE id = %s
-            RETURNING id, telegram_id, email, email_verified, phone_number, phone_verified,
-                      telegram_enabled, email_enabled, sms_enabled
+            RETURNING id, telegram_id, email, email_verified,
+                      telegram_enabled, email_enabled
         """, (
             int(telegram_enabled) if telegram_enabled is not None else None,
             norm_email,
             effective_email_verified,
             int(email_enabled) if email_enabled is not None else None,
-            phone_number,
-            effective_phone_verified,
-            int(sms_enabled) if sms_enabled is not None else None,
             user_id,
         ))
         updated = cursor.fetchone()
@@ -1293,6 +1279,7 @@ def update_user_notification_settings(user_id: int,
         raise
     finally:
         conn.close()
+
 
 
 def create_issue_report(user_id: int, category: str, message: str, prompt_id: int = None):
