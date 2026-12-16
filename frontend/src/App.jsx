@@ -274,6 +274,9 @@ export default function App() {
   const [issueEnv, setIssueEnv] = useState(IS_PRODUCTION ? 'production' : 'test');
   const [issueNote, setIssueNote] = useState('');
   const [issueCopied, setIssueCopied] = useState(false);
+  const [submittingIssue, setSubmittingIssue] = useState(false);
+  const [issueFeedback, setIssueFeedback] = useState(null);
+
 
   // History state (shaped by GET /watches/{watch_id}/history)
   const [expandedHistoryId, setExpandedHistoryId] = useState(null);
@@ -610,6 +613,40 @@ export default function App() {
       setIsProcessing(false);
     }
   };
+
+  const handleSubmitIssue = async () => {
+    const trimmed = issueNote.trim();
+    if (!trimmed || submittingIssue) return;
+
+    setSubmittingIssue(true);
+    setIssueFeedback(null);
+    try {
+      const res = await apiFetch('/issues', {
+        method: 'POST',
+        body: JSON.stringify({
+          category: 'user_feedback',
+          message: trimmed
+        })
+      });
+      setIssueNote('');
+      setIssueFeedback({
+        ok: true,
+        text: `Submitted (#${res?.issue?.id ?? 'logged'}) — sent to developer.`
+      });
+      setTimeout(() => {
+        setIssueFeedback(null);
+        setIssueBoxOpen(false);
+      }, 2000);
+    } catch (err) {
+      setIssueFeedback({
+        ok: false,
+        text: err.message || 'Could not submit issue.'
+      });
+    } finally {
+      setSubmittingIssue(false);
+    }
+  };
+
 
   const handleToggleWatchStatus = async (watch) => {
     const watchId = watch.watch_id ?? watch.id;
@@ -1138,87 +1175,77 @@ export default function App() {
 
       {/* Main Stage */}
       <main className="flex-1 min-w-0 relative z-10 flex flex-col h-screen pt-14 lg:pt-0 overflow-hidden">
-        {issueBoxOpen && (
-          <div className="mx-4 sm:mx-8 lg:mx-12 mt-4 bg-[#161619] border border-[#F48225]/35 rounded-xl p-4 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-xs font-semibold text-white">
-                <Bug className="w-4 h-4 text-[#F48225]" />
-                <span>Issue Box</span>
-                <span className="text-[#8E929B] font-normal">
-                  ({issueEnv === 'production' ? 'Production' : 'Test / Local'})
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setIssueEnv((prev) => (prev === 'test' ? 'production' : 'test'))
-                  }
-                  className="px-2.5 py-1 rounded bg-[#111113] hover:bg-[#1E1E24] border border-white/[0.08] text-[11px] text-[#D1D5DB]"
-                >
-                  Env: {issueEnv === 'test' ? 'Test' : 'Production'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setIssueBoxOpen(false)}
-                  className="p-1 text-[#8E929B] hover:text-white"
-                  aria-label="Close Issue Box"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
+             {issueBoxOpen && (
+                <div className="mx-4 sm:mx-8 lg:mx-12 mt-4 bg-[#161619] border border-[#F48225]/35 rounded-xl p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                      <Bug className="w-4 h-4 text-[#F48225]" />
+                      <span>Report an Issue or Feedback</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIssueFeedback(null);
+                        setIssueBoxOpen(false);
+                      }}
+                      className="p-1 text-[#8E929B] hover:text-white"
+                      aria-label="Close Issue Box"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
 
-            <textarea
-              rows={2}
-              value={issueNote}
-              onChange={(e) => setIssueNote(e.target.value)}
-              placeholder="Describe what happened (e.g. deleted watch came back when clicking Go to Chat)..."
-              className="w-full bg-[#111113] border border-white/[0.08] focus:border-[#F48225] rounded-lg px-3 py-2 text-xs text-white placeholder-[#6E727D] focus:outline-none"
-            />
+                  <textarea
+                    rows={2}
+                    value={issueNote}
+                    onChange={(e) => setIssueNote(e.target.value)}
+                    placeholder="Describe a bug, broken watch, or feedback..."
+                    className="w-full bg-[#111113] border border-white/[0.08] focus:border-[#F48225] rounded-lg px-3 py-2 text-xs text-white placeholder-[#6E727D] focus:outline-none"
+                  />
 
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[11px] text-[#8E929B]">
-                Copy to paste directly here — I will tell you if it is test-only or production-related.
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleCopyIssueSummary}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#222228] hover:bg-[#2C2C34] text-xs font-medium text-white border border-white/[0.08]"
-                >
-                  {issueCopied ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-emerald-400" />
-                      <span className="text-emerald-400">Copied</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5 text-[#F48225]" />
-                      <span>Copy Report</span>
-                    </>
-                  )}
-                </button>
-                {issueNote.trim() && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveTab('chat');
-                      handleSendMessage(
-                        `[${issueEnv.toUpperCase()} ISSUE] ${issueNote.trim()}`
-                      );
-                      setIssueNote('');
-                      setIssueBoxOpen(false);
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-[#F48225] hover:bg-[#FB923C] text-[#111113] text-xs font-semibold"
-                  >
-                    Send to Chat
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span
+                      className={`text-[11px] ${
+                        issueFeedback
+                          ? issueFeedback.ok
+                            ? 'text-emerald-400'
+                            : 'text-red-400'
+                          : 'text-[#8E929B]'
+                      }`}
+                    >
+                      {issueFeedback ? issueFeedback.text : 'Saved to Look Out and forwarded to the developer.'}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleCopyIssueSummary}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#222228] hover:bg-[#2C2C34] text-xs font-medium text-white border border-white/[0.08]"
+                      >
+                        {issueCopied ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-400" />
+                            <span className="text-emerald-400">Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5 text-[#F48225]" />
+                            <span>Copy</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!issueNote.trim() || submittingIssue}
+                        onClick={handleSubmitIssue}
+                        className="px-3 py-1.5 rounded-lg bg-[#F48225] hover:bg-[#FB923C] disabled:opacity-40 text-[#111113] text-xs font-semibold transition-colors"
+                      >
+                        {submittingIssue ? 'Submitting...' : 'Submit Feedback'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
 
         {/* ================= TAB 1: CHAT ================= */}
         {activeTab === 'chat' && (
