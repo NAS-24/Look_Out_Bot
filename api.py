@@ -10,6 +10,7 @@ import re
 import smtplib
 import sys
 import time
+import urllib.error
 import urllib.request
 from email.message import EmailMessage
 from typing import Optional
@@ -378,6 +379,7 @@ def _send_otp_delivery(email: str, code: str, expires_at: datetime.datetime):
                 headers={
                     "Authorization": f"Bearer {resend_api_key}",
                     "Content-Type": "application/json",
+                    "User-Agent": "LookOut/1.0",
                 },
                 method="POST",
             )
@@ -406,7 +408,10 @@ def _send_otp_delivery(email: str, code: str, expires_at: datetime.datetime):
             req = urllib.request.Request(
                 webhook_url,
                 data=body,
-                headers={"Content-Type": "application/json"},
+                headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": "LookOut/1.0",
+                },
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=8):
@@ -457,6 +462,7 @@ def _send_otp_delivery(email: str, code: str, expires_at: datetime.datetime):
         raise RuntimeError("Email delivery is not configured in production.")
 
     print(f"[DEV OTP] Email={email} Code={code} Expires={expires_at.isoformat()} UTC")
+
 
 
 

@@ -93,6 +93,7 @@ def send_email_alert(to_email: str, subject: str, body: str) -> bool:
                 headers={
                     "Authorization": f"Bearer {resend_api_key}",
                     "Content-Type": "application/json",
+                    "User-Agent": "LookOut/1.0",
                 },
                 json={
                     "from": from_email,
@@ -143,6 +144,7 @@ def send_email_alert(to_email: str, subject: str, body: str) -> bool:
     except Exception as e:
         print(f"  -> ERROR: Failed to send SMTP email: {e}")
         return False
+
 
 
 
