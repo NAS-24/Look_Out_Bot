@@ -1,10 +1,11 @@
 # 1. Use a lightweight Python/Linux base image
 FROM python:3.11-slim
 
-# Prevent .pyc clutter and ensure unbuffered stdout/stderr logs in containers
+# Prevent .pyc clutter, ensure unbuffered logs, and use a shared Playwright path
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PYTHONPATH=/app
+    PYTHONPATH=/app \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
 # 2. Set the working directory inside the container
 WORKDIR /app
@@ -16,7 +17,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # 5. Install Playwright's Chromium browser and Linux system dependencies
-RUN playwright install --with-deps chromium
+RUN playwright install --with-deps chromium && chmod -R 755 /ms-playwright
 
 # 6. Copy all application code into the container
 COPY . .
