@@ -17,6 +17,8 @@ _TIME_CUE_RE = re.compile(
     r"\b(\d{1,2}(?::\d{2})?\s*(?:am|pm)|ist|utc|gmt|timezone|tz|window|schedule|between\s+\d)\b",
     re.IGNORECASE,
 )
+_JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
+_URL_RE = re.compile(r"https?://[^\s]+", re.IGNORECASE)
 
 
 def _get_groq_client() -> Groq:
@@ -27,6 +29,35 @@ def _get_groq_client() -> Groq:
         timeout_s = float(getattr(config, "GROQ_GUARD_TIMEOUT_SECONDS", 12.0))
         _GROQ_CLIENT = Groq(api_key=config.GROQ_API_KEY, timeout=timeout_s)
     return _GROQ_CLIENT
+
+
+def _sanitize_prompt_for_guard(user_prompt: str) -> str:
+    """Shortens noisy tracking query strings while keeping the URL intact for intent checks."""
+    def _shorten_url(match: re.Match) -> str:
+        raw = match.group(0)
+        base = raw.split("?", 1)[0]
+        return base[:140]
+
+    cleaned = _URL_RE.sub(_shorten_url, user_prompt.strip())
+    return cleaned[:1000]
+
+
+def _extract_json_object(raw_text: str) -> dict | None:
+    text = (raw_text or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        match = _JSON_BLOCK_RE.search(text)
+        if not match:
+            return None
+        try:
+            parsed = json.loads(match.group(0))
+            return parsed if isinstance(parsed, dict) else None
+        except json.JSONDecodeError:
+            return None
 
 
 def _infer_schedule_fallback(user_prompt: str) -> dict:
@@ -70,7 +101,7 @@ def _normalize_guard_result(data: dict | None, user_prompt: str = "") -> dict:
         return {
             "is_valid": True,
             "reason": "",
-            "formatted_intent": formatted_intent,
+            "formatted_intent": formatted_intent or "monitor page for meaningful changes",
             "suggested_url_search": suggested_url_search,
             "source_timezone": source_timezone,
             "active_window_start": active_window_start,
@@ -92,7 +123,8 @@ def validate_and_format_intent(user_prompt: str) -> dict:
     """
     Evaluates if a user's request is a valid monitoring task.
     If valid, extracts the core intent, optional schedule hints (only when present),
-    and a search query suggestion in a single LLM round-trip.
+    and a search query suggestion in a single LLM round-trip, with a non-JSON-mode retry
+    on Groq json_validate_failed 400 errors.
     """
     if not user_prompt or not isinstance(user_prompt, str) or not user_prompt.strip():
         return {
@@ -120,6 +152,8 @@ def validate_and_format_intent(user_prompt: str) -> dict:
         }
 
     has_time_cues = bool(_TIME_CUE_RE.search(user_prompt))
+    sanitized_prompt = _sanitize_prompt_for_guard(user_prompt)
+    max_tokens = 260 if has_time_cues else 200
 
     system_prompt = (
         "You are the intake gatekeeper for Look Out, a background web monitoring daemon. "
@@ -134,23 +168,45 @@ def validate_and_format_intent(user_prompt: str) -> dict:
         '{"is_valid":true,"reason":"","formatted_intent":"...","suggested_url_search":"...","source_timezone":null,"active_window_start":null,"active_window_end":null}'
     )
 
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": f"User Prompt: {sanitized_prompt}"},
+    ]
+
     try:
         response = client.chat.completions.create(
             model=config.FAST_MODEL,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": f"User Prompt: {user_prompt.strip()[:1200]}"},
-            ],
+            messages=messages,
             temperature=0.1,
-            max_tokens=190 if has_time_cues else 140,
+            max_tokens=max_tokens,
             response_format={"type": "json_object"},
         )
-
         result_content = response.choices[0].message.content or ""
-        return _normalize_guard_result(json.loads(result_content), user_prompt=user_prompt)
+        parsed = _extract_json_object(result_content)
+        if parsed is not None:
+            return _normalize_guard_result(parsed, user_prompt=user_prompt)
+        raise ValueError("Empty or non-JSON guardrail response")
 
     except Exception as e:
+        err_text = str(e)
         print(f"Guardrail Error: {e}")
+
+        # Retry once without strict JSON mode when Groq fails JSON validation (400 json_validate_failed)
+        if "json_validate_failed" in err_text or "Failed to validate JSON" in err_text or "Empty or non-JSON" in err_text:
+            try:
+                retry_response = client.chat.completions.create(
+                    model=config.FAST_MODEL,
+                    messages=messages,
+                    temperature=0.1,
+                    max_tokens=max_tokens,
+                )
+                retry_content = retry_response.choices[0].message.content or ""
+                parsed = _extract_json_object(retry_content)
+                if parsed is not None:
+                    return _normalize_guard_result(parsed, user_prompt=user_prompt)
+            except Exception as retry_err:
+                print(f"Guardrail Retry Error: {retry_err}")
+
         return {
             "is_valid": False,
             "reason": "I'm having a technical problem right now. Please try again in a few minutes.",
