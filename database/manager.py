@@ -709,7 +709,7 @@ def consume_telegram_link_token(raw_token: str, telegram_id: int) -> dict:
 # --- NEW MIN-HEAP SCHEDULER FUNCTIONS ---
 
 def get_next_scrape_deadline():
-    """Fetches the absolute soonest timestamp required for the next scrape."""
+    """Fetches the absolute soonest timestamp required for the next active scrape."""
     conn = get_connection()
     try:
         cursor = conn.cursor()
@@ -724,6 +724,23 @@ def get_next_scrape_deadline():
         conn.close()
 
 
+def get_next_wake_deadline():
+    """Earliest deadline across active watches and due 12h cooldown probes."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT MIN(next_scrape_at)
+            FROM prompts
+            WHERE (is_active = 1)
+               OR (is_active = 0 AND last_status = 'cooldown_12h')
+        """)
+        row = cursor.fetchone()
+        return row[0] if row else None
+    finally:
+        conn.close()
+
+
 def get_due_prompts():
     """Fetches ONLY active watches whose scheduled time has passed."""
     conn = get_connection()
@@ -732,13 +749,99 @@ def get_due_prompts():
         cursor.execute("""
             SELECT prompts.id, prompts.user_id, prompts.target_url, prompts.intent, users.telegram_id,
                    prompts.active_window_start, prompts.active_window_end, prompts.source_timezone,
-                   prompts.protection_provider, prompts.protection_status_code
+                   prompts.protection_provider, prompts.protection_status_code, prompts.last_status,
+                   prompts.consecutive_failures
             FROM prompts
             JOIN users ON prompts.user_id = users.id
             WHERE prompts.is_active = 1 AND prompts.next_scrape_at <= CURRENT_TIMESTAMP
         """)
         rows = cursor.fetchall()
         return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def get_due_cooldown_prompts() -> list[dict]:
+    """Fetches watches in 12h cooldown whose recovery probe is due."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor(cursor_factory=RealDictCursor)
+        cursor.execute("""
+            SELECT p.id, p.user_id, p.target_url, p.intent, u.telegram_id,
+                   p.active_window_start, p.active_window_end, p.source_timezone,
+                   p.protection_provider, p.protection_status_code, p.last_status
+            FROM prompts p
+            JOIN users u ON p.user_id = u.id
+            WHERE p.is_active = 0
+              AND p.last_status = 'cooldown_12h'
+              AND p.next_scrape_at <= CURRENT_TIMESTAMP
+        """)
+        return [dict(r) for r in cursor.fetchall()]
+    finally:
+        conn.close()
+
+
+def set_watch_cooldown_12h(prompt_id: int, user_id: int, cooldown_hours: int = 12, status: str = "cooldown_12h"):
+    """Pauses a watch for cooldown_hours without touching 25-day check-in timestamps."""
+    resume_at = _utc_now_naive() + datetime.timedelta(hours=cooldown_hours)
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE prompts
+            SET is_active = 0,
+                last_status = %s,
+                last_checked_at = CURRENT_TIMESTAMP,
+                next_scrape_at = %s
+            WHERE id = %s AND user_id = %s
+        """, (status, resume_at, prompt_id, user_id))
+        conn.commit()
+        return resume_at
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def quietly_resume_watch(prompt_id: int, user_id: int):
+    """Resumes a watch after a successful post-12h probe without sending an email."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE prompts
+            SET is_active = 1,
+                consecutive_failures = 0,
+                last_status = 'recovered',
+                last_checked_at = CURRENT_TIMESTAMP,
+                next_scrape_at = CURRENT_TIMESTAMP
+            WHERE id = %s AND user_id = %s
+        """, (prompt_id, user_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def mark_permanently_blocked(prompt_id: int, user_id: int):
+    """Pauses a watch permanently after the post-12h probe still fails."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE prompts
+            SET is_active = 0,
+                last_status = 'auto_paused_blocked',
+                last_checked_at = CURRENT_TIMESTAMP
+            WHERE id = %s AND user_id = %s
+        """, (prompt_id, user_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -1306,13 +1409,14 @@ def get_user_prompts(user_id: int):
 
 
 def resume_prompt(user_id: int, prompt_id: int) -> bool:
-    """Sets a specific watch to active, refreshes confirmation, and clears pending check-ins."""
+    """Sets a specific watch to active, clears cooldown/block status, and resets check-ins."""
     conn = get_connection()
     try:
         cursor = conn.cursor()
         cursor.execute("""
             UPDATE prompts
             SET is_active = 1,
+                last_status = 'manual_resumed',
                 consecutive_failures = 0,
                 last_confirmed_at = CURRENT_TIMESTAMP,
                 checkin_sent_at = NULL,

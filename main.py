@@ -22,18 +22,22 @@ import config
 from database.manager import (
     auto_pause_expired_checkins,
     create_alert,
+    get_due_cooldown_prompts,
     get_due_prompts,
     get_latest_hash,
-    get_next_scrape_deadline,
+    get_next_wake_deadline,
     get_previous_text,
     get_stale_checkin_candidates,
     get_user_notification_settings,
     increment_failure,
     mark_checkin_sent,
+    mark_permanently_blocked,
     pause_prompt,
+    quietly_resume_watch,
     record_watch_check,
     reset_failure,
     save_scrape_history,
+    set_watch_cooldown_12h,
     update_next_scrape_time,
     update_watch_protection,
 )
@@ -47,6 +51,7 @@ DEFAULT_PROTECTION_NOTE = (
     "This site blocks bots and our dev is broke (₹0 proxy budget) — "
     "we'll try, may fail sometimes."
 )
+COOLDOWN_HOURS = 12
 
 
 def _parse_bool(val, default: bool = True) -> bool:
@@ -190,6 +195,7 @@ def dispatch_user_alerts(
     subject: str = "Look Out Alert",
     summary: str = None,
     telegram_reply_markup: dict | None = None,
+    email_only: bool = False,
 ) -> bool:
     """Dispatches alerts only to channels the user explicitly opted into and logs them."""
     prompt_id = prompt.get("id")
@@ -199,6 +205,8 @@ def dispatch_user_alerts(
     settings = get_user_notification_settings(user_id) if user_id else None
 
     if not settings:
+        if email_only:
+            return False
         sent = send_telegram_message(telegram_id, plain_text, reply_markup=telegram_reply_markup)
         if user_id:
             create_alert(user_id, prompt_id, "telegram", alert_summary, sent)
@@ -206,7 +214,7 @@ def dispatch_user_alerts(
 
     delivered = False
 
-    if settings.get("telegram_enabled"):
+    if not email_only and settings.get("telegram_enabled"):
         sent = send_telegram_message(telegram_id, plain_text, reply_markup=telegram_reply_markup)
         create_alert(user_id, prompt_id, "telegram", alert_summary, sent)
         if sent:
@@ -353,6 +361,103 @@ def _run_stale_checkin_lifecycle():
             mark_checkin_sent(watch_id, grace_hours=grace_hours)
 
 
+def _handle_fetch_failure(prompt: dict, outcome: str, status_code, is_waf_outcome: bool, reason_label: str) -> str:
+    """Shared strike handler: badge on #1/#2 (silent), 12h cooldown + light-humor email on #3."""
+    prompt_id = prompt["id"]
+    user_id = prompt.get("user_id")
+    target_url = prompt["target_url"]
+
+    provider = prompt.get("protection_provider") or (
+        "WAF / Challenge" if is_waf_outcome else (f"HTTP {status_code}" if status_code else "Bot / Block")
+    )
+    try:
+        update_watch_protection(prompt_id, provider=provider, status_code=status_code)
+    except Exception:
+        pass
+
+    fail_count = increment_failure(prompt_id)
+    print(f"  -> Consecutive failures for Watch {prompt_id}: {fail_count}/3 ({reason_label})")
+
+    if fail_count >= 3:
+        resume_at = set_watch_cooldown_12h(
+            prompt_id,
+            user_id=user_id,
+            cooldown_hours=COOLDOWN_HOURS,
+            status="cooldown_12h",
+        )
+        print(f"  -> [12H COOLDOWN] Watch {prompt_id} paused until {resume_at} UTC.")
+        msg = (
+            f"Look Out — 12-Hour Cooldown Started\n\n"
+            f"Watch #{prompt_id} ('{prompt.get('intent')}') hit bot/fetch blocks 3 times in a row "
+            f"({provider}, status={status_code}).\n"
+            f"{DEFAULT_PROTECTION_NOTE}\n\n"
+            f"URL: {target_url}\n"
+            f"I've paused polling for 12 hours and will automatically re-check once."
+        )
+        dispatch_user_alerts(
+            prompt,
+            msg,
+            subject="Look Out: Watch Paused for 12h Cooldown",
+            summary=f"12h cooldown after 3 failures ({provider}).",
+            email_only=True,
+        )
+        return "cooldown_12h"
+
+    return "waf_blocked" if is_waf_outcome else "error"
+
+
+def _probe_cooldown_watch(prompt: dict) -> str:
+    """Runs the single post-12h probe. Quietly resumes on 200; otherwise pauses & emails plainly."""
+    prompt_id = prompt["id"]
+    user_id = prompt.get("user_id")
+    target_url = prompt["target_url"]
+
+    print(f"\n[Cooldown Probe {prompt_id}] Testing {target_url}...")
+    fetch_result = fetch_html_with_status(target_url)
+    raw_html = fetch_result.get("html") or ""
+    outcome = fetch_result.get("outcome") or "error"
+    status_code = fetch_result.get("status_code")
+
+    is_waf_outcome = outcome == "waf_blocked" or is_waf_challenge_html(raw_html)
+    clean_text = sanitize_html(raw_html, skip_on_waf=True)
+
+    if not is_waf_outcome and clean_text:
+        print(f"  -> Probe succeeded (status={status_code}). Quietly resuming Watch {prompt_id}.")
+        try:
+            update_watch_protection(prompt_id, provider=None, status_code=status_code)
+        except Exception:
+            pass
+        quietly_resume_watch(prompt_id, user_id=user_id)
+        return "resumed_quiet"
+
+    provider = prompt.get("protection_provider") or (
+        "WAF / Challenge" if is_waf_outcome else (f"HTTP {status_code}" if status_code else "Fetch Error")
+    )
+    try:
+        update_watch_protection(prompt_id, provider=provider, status_code=status_code)
+    except Exception:
+        pass
+
+    mark_permanently_blocked(prompt_id, user_id=user_id)
+    print(f"  -> Probe still blocked (outcome={outcome}, status={status_code}). Pausing Watch {prompt_id}.")
+
+    msg = (
+        f"Look Out — Watch Paused (Still Blocked)\n\n"
+        f"We re-checked Watch #{prompt_id} ('{prompt.get('intent')}') after the 12-hour cooldown, "
+        f"and the site is still blocking automated requests ({provider}, status={status_code}).\n\n"
+        f"URL: {target_url}\n\n"
+        f"This watch has been paused. You can try a different URL or resume manually later."
+    )
+    dispatch_user_alerts(
+        prompt,
+        msg,
+        subject="Look Out: Watch Paused — Target Still Blocked",
+        summary=f"Auto-paused after failed 12h cooldown probe ({provider}).",
+        email_only=True,
+    )
+    return "auto_paused_blocked"
+
+
 def process_prompt(prompt) -> str:
     """Handles the scrape, diff, and evaluation for a single active watch. Returns check status."""
     prompt_id = prompt["id"]
@@ -370,46 +475,9 @@ def process_prompt(prompt) -> str:
     is_waf_outcome = outcome == "waf_blocked" or is_waf_challenge_html(raw_html)
     clean_text = sanitize_html(raw_html, skip_on_waf=True)
 
-    if is_waf_outcome:
-        provider = prompt.get("protection_provider") or "WAF / Challenge"
-        try:
-            update_watch_protection(prompt_id, provider=provider, status_code=status_code)
-        except Exception:
-            pass
-
     if not clean_text:
         print(f"  -> ERROR: Failed to extract text (outcome={outcome}, status={status_code}).")
-
-        fail_count = increment_failure(prompt_id)
-        print(f"  -> Consecutive failures for Watch {prompt_id}: {fail_count}/3")
-
-        if fail_count >= 3:
-            print("  -> [!!!] CIRCUIT BREAKER TRIPPED. Pausing watch.")
-            if is_waf_outcome:
-                provider = prompt.get("protection_provider") or "WAF / Challenge"
-                msg = (
-                    f"Look Out Alert (Bot Block / WAF)\n\n"
-                    f"I hit bot protection ({provider}) 3 times in a row on this page.\n"
-                    f"{DEFAULT_PROTECTION_NOTE}\n\n"
-                    f"URL: {target_url}\n\n"
-                    f"This watch has been paused. Use /resume {prompt_id} to retry later."
-                )
-                summary = f"Auto-paused after 3 consecutive bot/WAF blocks ({provider})."
-            else:
-                msg = (
-                    f"Look Out Alert\n\n"
-                    f"I couldn't read your target page the last 3 times I checked it. "
-                    f"The site might be blocking me or permanently offline.\n\n"
-                    f"URL: {target_url}\n\n"
-                    f"This watch has been paused. Use /resume {prompt_id} if you want me to try again later."
-                )
-                summary = "Watch auto-paused after 3 consecutive fetch failures."
-
-            dispatch_user_alerts(prompt, msg, subject="Look Out: Watch Paused After Failures", summary=summary)
-            pause_prompt_in_db(prompt_id, user_id=user_id)
-            return "waf_paused" if is_waf_outcome else "paused_error"
-
-        return "waf_blocked" if is_waf_outcome else "error"
+        return _handle_fetch_failure(prompt, outcome, status_code, is_waf_outcome, "fetch_error")
 
     current_hash = generate_hash(clean_text)
     last_hash = get_latest_hash(prompt_id)
@@ -468,29 +536,7 @@ def process_prompt(prompt) -> str:
     # The Relative Length Guard
     if old_text and len(clean_text) < (0.2 * len(old_text)):
         print(f"  -> [!] MASSIVE DROP-OFF: New text is {len(clean_text)} chars, old was {len(old_text)}. Treating as blocked interstitial.")
-
-        fail_count = increment_failure(prompt_id)
-        print(f"  -> Consecutive failures for Watch {prompt_id}: {fail_count}/3")
-
-        if fail_count >= 3:
-            print("  -> [!!!] CIRCUIT BREAKER TRIPPED. Pausing watch.")
-            msg = (
-                f"Look Out Alert\n\n"
-                f"I couldn't read your target page the last 3 times I checked it. "
-                f"The site might be blocking me or permanently offline.\n\n"
-                f"URL: {target_url}\n\n"
-                f"This watch has been paused. Use /resume {prompt_id} if you want me to try again later."
-            )
-            dispatch_user_alerts(
-                prompt,
-                msg,
-                subject="Look Out: Watch Paused After Failures",
-                summary="Watch auto-paused after repeated content drop-off.",
-            )
-            pause_prompt_in_db(prompt_id, user_id=user_id)
-            return "paused_drop"
-
-        return "drop_error"
+        return _handle_fetch_failure(prompt, "drop_off", status_code, is_waf_outcome, "drop_off")
 
     evaluation = evaluate_diff(intent, old_text, clean_text)
 
@@ -541,6 +587,13 @@ def run_daemon():
     while True:
         try:
             _run_stale_checkin_lifecycle()
+
+            for cooldown_prompt in get_due_cooldown_prompts():
+                try:
+                    _probe_cooldown_watch(cooldown_prompt)
+                except Exception as probe_err:
+                    print(f"  -> Critical Error probing cooldown prompt {cooldown_prompt['id']}: {probe_err}")
+
             due_prompts = get_due_prompts()
 
             for prompt in due_prompts:
@@ -552,7 +605,7 @@ def run_daemon():
                     record_watch_check(prompt["id"], status="error", scraped=False)
                     status = "error"
 
-                if status in ("paused_error", "paused_drop", "waf_paused", "triggered_paused"):
+                if status in ("cooldown_12h", "paused_error", "paused_drop", "waf_paused", "triggered_paused"):
                     print(f"  -> Watch {prompt['id']} paused ({status}); skipping next scrape reschedule.")
                     continue
 
@@ -564,7 +617,7 @@ def run_daemon():
                 update_next_scrape_time(prompt["id"], next_time, status=status)
                 print(f"  -> Next scrape scheduled for: {next_time} UTC")
 
-            next_deadline = get_next_scrape_deadline()
+            next_deadline = get_next_wake_deadline()
 
             if next_deadline is None:
                 interruptible_sleep(3600)

@@ -243,10 +243,24 @@ def _shape_watch(watch: dict) -> dict:
     checkin_pending = bool(is_active and checkin_sent_at is not None)
     last_status = watch.get("last_status")
 
+    if is_active:
+        status_label = "active"
+    elif last_status == "cooldown_12h":
+        status_label = "cooldown_12h"
+    elif last_status == "auto_paused_blocked":
+        status_label = "blocked"
+    elif last_status == "auto_paused_stale":
+        status_label = "stale_paused"
+    else:
+        status_label = "paused"
+
+    in_cooldown_12h = (not is_active) and last_status == "cooldown_12h"
+    auto_paused_blocked = (not is_active) and last_status == "auto_paused_blocked"
+
     shaped = dict(watch)
     shaped.update({
         "watch_id": watch.get("id"),
-        "status": "active" if is_active else ("stale_paused" if last_status == "auto_paused_stale" else "paused"),
+        "status": status_label,
         "is_active": 1 if is_active else 0,
         "is_paused": not is_active,
         "has_locked_baseline": bool(locked_baseline),
@@ -287,6 +301,8 @@ def _shape_watch(watch: dict) -> dict:
             "last_status": last_status,
             "consecutive_failures": failures,
             "circuit_breaker_tripped": (not is_active) and failures >= 3,
+            "cooldown_12h": in_cooldown_12h,
+            "auto_paused_blocked": auto_paused_blocked,
             "checkin_pending": checkin_pending,
             "auto_paused_stale": (not is_active) and last_status == "auto_paused_stale",
         },
@@ -1121,3 +1137,4 @@ async def submit_issue(
     )
     await asyncio.to_thread(_dispatch_admin_issue_alert, issue, current_user)
     return {"status": "submitted", "issue": issue}
+

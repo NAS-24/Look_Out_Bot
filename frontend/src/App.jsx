@@ -34,8 +34,7 @@ import {
   Search,
   FileText,
   BookOpen,
-  Bug,
-  PlayCircle
+  Bug
 } from 'lucide-react';
 
 const API_BASE_URL = (
@@ -43,6 +42,13 @@ const API_BASE_URL = (
 ).replace(/\/+$/, '');
 const TOKEN_STORAGE_KEY = 'lookout_access_token';
 const IS_PRODUCTION = Boolean(import.meta.env.PROD);
+
+const WALKTHROUGH_VIDEO_ID = 'gPEYTpfqsz4';
+const WALKTHROUGH_WATCH_URL = `https://www.youtube.com/watch?v=${WALKTHROUGH_VIDEO_ID}`;
+const WALKTHROUGH_EMBED_URL = `https://www.youtube.com/embed/${WALKTHROUGH_VIDEO_ID}`;
+
+const DEFAULT_BOT_BLOCK_NOTE =
+  "This site blocks bots and our dev is broke (₹0 proxy budget) — we'll try, may fail sometimes.";
 
 const BinocularsIcon = ({ className = 'w-6 h-6' }) => (
   <svg
@@ -266,9 +272,8 @@ function formatDisplayUrl(rawUrl) {
 const ProtectionWarningBanner = ({ warning, compact = false }) => {
   if (!warning?.protected) return null;
   const provider = warning.provider || 'WAF / Challenge';
-  const message =
-    warning.message ||
-    "This site blocks bots and our dev is broke (₹0 proxy budget) — we'll try, may fail sometimes.";
+  const statusCode = warning.status_code ? ` (${warning.status_code})` : '';
+  const message = warning.message || DEFAULT_BOT_BLOCK_NOTE;
 
   return (
     <div
@@ -279,7 +284,10 @@ const ProtectionWarningBanner = ({ warning, compact = false }) => {
       <div className="flex items-start gap-2">
         <AlertCircle className="w-3.5 h-3.5 text-[#F48225] shrink-0 mt-0.5" />
         <div className="min-w-0">
-          <span className="font-semibold text-[#F48225] mr-1.5">{provider}</span>
+          <span className="font-semibold text-[#F48225] mr-1.5">
+            {provider}
+            {statusCode}
+          </span>
           <span className="break-words">{message}</span>
         </div>
       </div>
@@ -708,7 +716,8 @@ export default function App() {
     const prevSnapshot = {
       status: watch.status,
       is_active: watch.is_active,
-      is_paused: watch.is_paused
+      is_paused: watch.is_paused,
+      health: watch.health
     };
 
     pendingActionWatchIdsRef.current[watchId] = 'toggle';
@@ -721,7 +730,16 @@ export default function App() {
           ...w,
           status: nextPaused ? 'paused' : 'active',
           is_active: nextPaused ? 0 : 1,
-          is_paused: nextPaused
+          is_paused: nextPaused,
+          health: wasPaused
+            ? {
+                ...(w.health || {}),
+                cooldown_12h: false,
+                auto_paused_blocked: false,
+                auto_paused_stale: false,
+                last_status: 'manual_resumed'
+              }
+            : w.health
         };
       })
     );
@@ -1021,7 +1039,14 @@ export default function App() {
     maxActiveWatches > 0 ? Math.min(100, (activeWatchesCount / maxActiveWatches) * 100) : 0;
 
   const staleAttentionCount = watches.filter(
-    (w) => w.checkin_pending || w.health?.auto_paused_stale || w.status === 'stale_paused'
+    (w) =>
+      w.checkin_pending ||
+      w.health?.auto_paused_stale ||
+      w.health?.cooldown_12h ||
+      w.health?.auto_paused_blocked ||
+      w.blocked ||
+      w.cooldown_12h ||
+      w.status === 'stale_paused'
   ).length;
 
   if (authLoading) {
@@ -1529,14 +1554,15 @@ export default function App() {
 
                 <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#7E828C]">
                   <span>
-                    Tip: Include a <code className="text-[#D1D5DB]">https://</code> link in one message for fastest setup.
+                    Tip: Be specific about what to watch (e.g., &ldquo;price drop under ₹4,000&rdquo; or &ldquo;PDF link&rdquo;) + a{' '}
+                    <code className="text-[#D1D5DB]">https://</code> URL. Bot-protected sites may still block probes.
                   </span>
                   <button
                     type="button"
                     onClick={() => setActiveTab('how-to-use')}
                     className="text-[#F48225] hover:underline font-medium"
                   >
-                    Prompt recipes & guide →
+                    Prompt recipes & walkthrough →
                   </button>
                 </div>
               </div>
@@ -1612,7 +1638,12 @@ export default function App() {
                     const watchId = watch.watch_id ?? watch.id;
                     const personalWatchNumber = index + 1;
                     const isActive = watch.status === 'active' || watch.is_active === 1;
-                    const isStalePaused = watch.status === 'stale_paused' || watch.health?.auto_paused_stale;
+                    const healthInfo = watch.health || {};
+                    const isCooldown12h = Boolean(watch.cooldown_12h ?? healthInfo.cooldown_12h);
+                    const isBlocked = Boolean(watch.blocked ?? healthInfo.auto_paused_blocked);
+                    const isStalePaused =
+                      Boolean(watch.stale_paused ?? healthInfo.auto_paused_stale) ||
+                      watch.status === 'stale_paused';
                     const isCheckinPending = Boolean(watch.checkin_pending);
                     const isCheckinBusy = Boolean(checkinActionWatchIds[watchId]);
                     const isHistoryOpen = expandedHistoryId === watchId;
@@ -1622,15 +1653,38 @@ export default function App() {
                     const baselineInfo = watch.baseline || {};
                     const timingInfo = watch.timing || {};
                     const scheduleInfo = watch.schedule || {};
-                    const healthInfo = watch.health || {};
                     const historyPayload = historyByWatch[watchId];
                     const cleanUrl = formatDisplayUrl(watch.target_url);
+
+                    const statusBadgeLabel = isActive
+                      ? 'Active'
+                      : isCooldown12h
+                      ? '12h Cooldown'
+                      : isBlocked
+                      ? 'Blocked (Auto-Paused)'
+                      : isStalePaused
+                      ? 'Paused (Stale)'
+                      : 'Paused';
+
+                    const hasProtectionBadge = Boolean(
+                      watch.protection_warning?.protected ||
+                        healthInfo.protection_provider ||
+                        (healthInfo.consecutive_failures ?? 0) > 0
+                    );
+                    const protectionLabel =
+                      watch.protection_warning?.provider ||
+                      healthInfo.protection_provider ||
+                      'Bot / WAF';
+                    const protectionCode =
+                      watch.protection_warning?.status_code ?? healthInfo.protection_status_code;
 
                     return (
                       <div
                         key={watchId}
                         className={`bg-[#161619] border rounded-xl p-5 ${
-                          isCheckinPending || isStalePaused
+                          isBlocked
+                            ? 'border-red-500/40'
+                            : isCooldown12h || isCheckinPending || isStalePaused
                             ? 'border-[#F48225]/45'
                             : isActive
                             ? 'border-white/[0.09]'
@@ -1644,7 +1698,9 @@ export default function App() {
                                 className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md text-xs font-medium ${
                                   isActive
                                     ? 'bg-[#F48225]/10 text-[#F48225] border border-[#F48225]/30'
-                                    : isStalePaused
+                                    : isBlocked
+                                    ? 'bg-red-500/10 text-red-300 border border-red-500/35'
+                                    : isCooldown12h || isStalePaused
                                     ? 'bg-amber-500/10 text-amber-300 border border-amber-500/35'
                                     : 'bg-white/[0.04] text-[#9CA3AF] border border-white/[0.08]'
                                 }`}
@@ -1653,13 +1709,25 @@ export default function App() {
                                   className={`w-1.5 h-1.5 rounded-full ${
                                     isActive
                                       ? 'bg-[#F48225]'
-                                      : isStalePaused
+                                      : isBlocked
+                                      ? 'bg-red-400'
+                                      : isCooldown12h || isStalePaused
                                       ? 'bg-amber-400'
                                       : 'bg-[#6B7280]'
                                   }`}
                                 />
-                                {isActive ? 'Active' : isStalePaused ? 'Paused (Stale)' : 'Paused'}
+                                {statusBadgeLabel}
                               </span>
+
+                              {hasProtectionBadge && (
+                                <span className="px-2 py-0.5 rounded-md text-[11px] font-medium bg-[#F48225]/10 text-[#FDBA74] border border-[#F48225]/30">
+                                  {protectionLabel}
+                                  {protectionCode ? ` · ${protectionCode}` : ''}
+                                  {(healthInfo.consecutive_failures ?? 0) > 0 && !isBlocked
+                                    ? ` · ${healthInfo.consecutive_failures}/3`
+                                    : ''}
+                                </span>
+                              )}
 
                               {isCheckinPending && (
                                 <span className="px-2 py-0.5 rounded-md text-[11px] font-medium bg-[#F48225]/15 text-[#FDBA74] border border-[#F48225]/40">
@@ -1667,7 +1735,7 @@ export default function App() {
                                 </span>
                               )}
 
-                              {healthInfo.circuit_breaker_tripped && (
+                              {healthInfo.circuit_breaker_tripped && !isCooldown12h && !isBlocked && (
                                 <span className="px-2 py-0.5 rounded-md text-[11px] font-medium bg-red-500/10 text-red-300 border border-red-500/30">
                                   Circuit Breaker Tripped
                                 </span>
@@ -1678,7 +1746,45 @@ export default function App() {
                               </h3>
                             </div>
 
-                            {(isCheckinPending || isStalePaused) && (
+                            {isCooldown12h && (
+                              <div className="rounded-lg bg-amber-500/10 border border-amber-500/35 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                <div className="text-xs text-amber-200">
+                                  <span className="font-semibold text-amber-300">12-hour cooldown active.</span>{' '}
+                                  Hit bot/fetch blocks 3 times; we&apos;ll run one probe around{' '}
+                                  <span className="tabular-nums font-medium">
+                                    {formatTimestamp(timingInfo.next_scrape_at)}
+                                  </span>
+                                  . You can also resume manually now.
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={isToggling}
+                                  onClick={() => handleToggleWatchStatus(watch)}
+                                  className="px-3 py-1.5 rounded-lg bg-[#F48225] hover:bg-[#FB923C] disabled:opacity-50 text-[#111113] text-xs font-semibold shrink-0 transition-colors"
+                                >
+                                  Resume Now
+                                </button>
+                              </div>
+                            )}
+
+                            {isBlocked && (
+                              <div className="rounded-lg bg-red-500/10 border border-red-500/35 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                <div className="text-xs text-red-200">
+                                  <span className="font-semibold text-red-300">Auto-paused after 12h probe.</span>{' '}
+                                  The target is still blocking automated checks. Try a different URL or click Resume to re-test manually.
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={isToggling}
+                                  onClick={() => handleToggleWatchStatus(watch)}
+                                  className="px-3 py-1.5 rounded-lg bg-red-500/20 hover:bg-red-500/30 disabled:opacity-50 text-red-100 border border-red-400/40 text-xs font-semibold shrink-0 transition-colors"
+                                >
+                                  Resume Manually
+                                </button>
+                              </div>
+                            )}
+
+                            {(isCheckinPending || isStalePaused) && !isCooldown12h && !isBlocked && (
                               <div className="rounded-lg bg-[#F48225]/10 border border-[#F48225]/35 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                                 <div className="text-xs text-[#FDBA74]">
                                   {isCheckinPending ? (
@@ -1786,10 +1892,14 @@ export default function App() {
                               </div>
 
                               <div className="bg-[#111113] border border-white/[0.06] rounded-lg px-3 py-2.5">
-                                <div className="text-[11px] text-[#7E828C]">Next Scheduled Check</div>
+                                <div className="text-[11px] text-[#7E828C]">
+                                  {isCooldown12h ? 'Next Recovery Probe' : 'Next Scheduled Check'}
+                                </div>
                                 <div className="text-xs font-medium text-[#E5E7EB] mt-1 flex items-center gap-1.5 tabular-nums">
                                   <Clock className="w-3.5 h-3.5 text-[#F48225]" />
-                                  <span>{formatTimestamp(timingInfo.next_scrape_at)}</span>
+                                  <span>
+                                    {isBlocked ? 'Paused (manual resume)' : formatTimestamp(timingInfo.next_scrape_at)}
+                                  </span>
                                 </div>
                               </div>
                             </div>
@@ -2028,17 +2138,40 @@ export default function App() {
                 </button>
               </div>
 
-              {/* Embedded Demo Video Placeholder */}
-              <div className="bg-[#161619] border border-white/[0.08] rounded-xl p-6">
-                <div className="aspect-video w-full rounded-lg bg-[#111113] border border-dashed border-white/[0.14] flex flex-col items-center justify-center text-center px-6">
-                  <PlayCircle className="w-12 h-12 text-[#F48225] mb-3" />
-                  <h3 className="text-sm font-semibold text-white">
-                    60-Second Walkthrough (Demo Video Placeholder)
-                  </h3>
-                  <p className="text-xs text-[#8E929B] max-w-md mt-1.5">
-                    Drop your walkthrough video URL or embed iframe here to show intent intake, Day Zero baseline locking, and Telegram/email alerts.
-                  </p>
+              {/* Embedded Walkthrough Video */}
+              <div className="bg-[#161619] border border-white/[0.08] rounded-xl p-5 space-y-3">
+                <div className="aspect-video w-full rounded-lg overflow-hidden bg-[#111113] border border-white/[0.08]">
+                  <iframe
+                    src={WALKTHROUGH_EMBED_URL}
+                    title="Look Out: How it Works Walkthrough"
+                    className="w-full h-full"
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                    allowFullScreen
+                  />
                 </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#9CA3AF]">
+                  <span>
+                    60-second walkthrough covering intent intake, baseline locking, and email/Telegram alerts.
+                  </span>
+                  <a
+                    href={WALKTHROUGH_WATCH_URL}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[#F48225] hover:underline font-medium"
+                  >
+                    <span>Watch on YouTube</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                </div>
+              </div>
+
+              {/* Prompt & Bot Protection Tips */}
+              <div className="bg-[#161619] border border-white/[0.08] rounded-xl p-4 space-y-1.5 text-xs text-[#D1D5DB]">
+                <div className="font-semibold text-white">Prompt &amp; Bot Protection Tips</div>
+                <p className="text-[#9CA3AF]">
+                  Include a specific condition (price threshold, PDF/notice keyword, or stock change) and an exact{' '}
+                  <code className="text-[#E5E7EB]">https://</code> URL. After 3 bot/WAF blocks, Look Out enters a 12-hour cooldown, probes once, and pauses with a manual Resume button if still blocked.
+                </p>
               </div>
 
               {/* Copyable Prompt Recipes */}
