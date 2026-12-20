@@ -731,7 +731,8 @@ def get_due_prompts():
         cursor = conn.cursor(cursor_factory=RealDictCursor)
         cursor.execute("""
             SELECT prompts.id, prompts.user_id, prompts.target_url, prompts.intent, users.telegram_id,
-                   prompts.active_window_start, prompts.active_window_end, prompts.source_timezone
+                   prompts.active_window_start, prompts.active_window_end, prompts.source_timezone,
+                   prompts.protection_provider, prompts.protection_status_code
             FROM prompts
             JOIN users ON prompts.user_id = users.id
             WHERE prompts.is_active = 1 AND prompts.next_scrape_at <= CURRENT_TIMESTAMP
@@ -924,9 +925,13 @@ def add_new_watch(user_id: int, intent: str, target_url: str,
 
 # --- 25-DAY "STILL WATCHING?" LIFECYCLE FUNCTIONS ---
 
-def get_stale_checkin_candidates(stale_days: int = DEFAULT_STALE_CHECKIN_DAYS):
-    """Fetches active watches that have not been confirmed within stale_days and have no pending check-in."""
-    cutoff = _utc_now_naive() - datetime.timedelta(days=stale_days)
+def get_stale_checkin_candidates(
+    checkin_days: int | None = None,
+    stale_days: int = DEFAULT_STALE_CHECKIN_DAYS,
+):
+    """Fetches active watches that have not been confirmed within checkin_days and have no pending check-in."""
+    effective_days = checkin_days if checkin_days is not None else stale_days
+    cutoff = _utc_now_naive() - datetime.timedelta(days=effective_days)
     conn = get_connection()
     try:
         cursor = conn.cursor(cursor_factory=RealDictCursor)
@@ -1039,6 +1044,16 @@ def auto_pause_stale_watch(prompt_id: int, status: str = "auto_paused_stale") ->
         raise
     finally:
         conn.close()
+
+
+def auto_pause_expired_checkins(status: str = "auto_paused_stale") -> list[dict]:
+    """Auto-pauses all expired check-in watches and returns the rows that were paused."""
+    expired_rows = get_expired_checkin_prompts()
+    paused = []
+    for watch in expired_rows:
+        if auto_pause_stale_watch(watch["id"], status=status):
+            paused.append(watch)
+    return paused
 
 
 # --- CIRCUIT BREAKER FUNCTIONS (L-07 & L-14) ---
