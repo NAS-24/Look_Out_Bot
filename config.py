@@ -29,6 +29,16 @@ def _get_int(name: str, default: int) -> int:
         raise ValueError(f"Invalid integer for {name}: {raw!r}") from exc
 
 
+def _get_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid float for {name}: {raw!r}") from exc
+
+
 # 1. Environment & Auth / Telegram Settings
 APP_ENV = (
     os.getenv("APP_ENV")
@@ -64,7 +74,13 @@ CORS_ORIGINS = [
 ]
 MAX_ACTIVE_WATCHES_PER_USER = _get_int("MAX_ACTIVE_WATCHES_PER_USER", 2)
 
-# 4. Database Selection (strict production isolation)
+# 4. Timeouts & 25-Day Lifecycle Settings
+GROQ_TIMEOUT_SECONDS = _get_float("GROQ_TIMEOUT_SECONDS", 15.0)
+GROQ_GUARD_TIMEOUT_SECONDS = _get_float("GROQ_GUARD_TIMEOUT_SECONDS", 12.0)
+STALE_CHECKIN_DAYS = _get_int("STALE_CHECKIN_DAYS", 25)
+STALE_GRACE_HOURS = _get_int("STALE_GRACE_HOURS", 48)
+
+# 5. Database Selection (strict production isolation)
 RAW_DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip() or None
 TEST_DATABASE_URL = (os.getenv("TEST_DATABASE_URL") or "").strip() or None
 
@@ -88,7 +104,7 @@ else:
     DATABASE_URL = RAW_DATABASE_URL
     ACTIVE_DATABASE_URL = RAW_DATABASE_URL or TEST_DATABASE_URL
 
-# 5. Model Constants
+# 6. Model Constants
 FAST_MODEL = "openai/gpt-oss-20b"   # Used for Source Discovery
 SLOW_MODEL = "openai/gpt-oss-120b"  # Used for deep Diff Evaluation
 

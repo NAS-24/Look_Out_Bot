@@ -29,6 +29,7 @@ from database.manager import (
     DEFAULT_SESSION_TTL_DAYS,
     add_new_watch,
     check_user_limit,
+    confirm_watch_active,
     create_email_otp,
     create_issue_report,
     create_telegram_link_token,
@@ -48,15 +49,32 @@ from database.manager import (
     update_watch_schedule,
     verify_and_consume_email_otp,
 )
-from intelligence.evaluator import extract_watch_parameters
+from intelligence.evaluator import extract_watch_parameters, has_schedule_cues, infer_default_schedule
 from intelligence.guard import validate_and_format_intent
-from utils.url_check import check_url
+from utils.url_check import check_url_with_protection
 
 try:
     from Bot import notify_admin_issue as _bot_notify_admin_issue
 except Exception as exc:
     print(f"Warning: Could not import notify_admin_issue from Bot: {exc}")
     _bot_notify_admin_issue = None
+
+DEFAULT_PROTECTION_MESSAGE = (
+    "This site blocks bots and our dev is broke (₹0 proxy budget) — "
+    "we'll try, may fail sometimes."
+)
+
+
+def _build_protection_warning(protection: Optional[dict]) -> Optional[dict]:
+    if not protection or not protection.get("protected"):
+        return None
+    return {
+        "protected": True,
+        "provider": protection.get("provider") or "WAF / Challenge",
+        "status_code": protection.get("status_code"),
+        "reason": protection.get("reason"),
+        "message": protection.get("message") or DEFAULT_PROTECTION_MESSAGE,
+    }
 
 
 def _dispatch_admin_issue_alert(issue: dict, reporter_user: dict):
@@ -173,7 +191,6 @@ class NotificationSettingsRequest(BaseModel):
     email_enabled: Optional[bool] = None
 
 
-
 class IssueCreateRequest(BaseModel):
     category: str = Field(default="general", min_length=1)
     message: str = Field(..., min_length=1)
@@ -201,23 +218,46 @@ def _iso_or_none(value) -> Optional[str]:
 
 
 def _shape_watch(watch: dict) -> dict:
-    """Shapes a watch row with explicit status, locked baseline, schedule, and timing fields."""
+    """Shapes a watch row with explicit status, locked baseline, schedule, timing, and check-in fields."""
     is_active = watch.get("is_active") == 1
     locked_baseline = watch.get("initial_baseline_text")
     latest_text = watch.get("latest_text")
     history_count = int(watch.get("history_count") or 0)
     failures = int(watch.get("consecutive_failures") or 0)
 
+    provider = watch.get("protection_provider")
+    protection_warning = (
+        {
+            "protected": True,
+            "provider": provider,
+            "status_code": watch.get("protection_status_code"),
+            "reason": "persisted_provider",
+            "message": DEFAULT_PROTECTION_MESSAGE,
+        }
+        if provider
+        else None
+    )
+
+    checkin_sent_at = watch.get("checkin_sent_at")
+    checkin_expires_at = watch.get("checkin_expires_at")
+    checkin_pending = bool(is_active and checkin_sent_at is not None)
+    last_status = watch.get("last_status")
+
     shaped = dict(watch)
     shaped.update({
         "watch_id": watch.get("id"),
-        "status": "active" if is_active else "paused",
+        "status": "active" if is_active else ("stale_paused" if last_status == "auto_paused_stale" else "paused"),
         "is_active": 1 if is_active else 0,
         "is_paused": not is_active,
         "has_locked_baseline": bool(locked_baseline),
         "locked_baseline_text": locked_baseline,
         "latest_snapshot_text": latest_text,
         "snapshot_count": history_count,
+        "protection_warning": protection_warning,
+        "checkin_pending": checkin_pending,
+        "last_confirmed_at": _iso_or_none(watch.get("last_confirmed_at")),
+        "checkin_sent_at": _iso_or_none(checkin_sent_at),
+        "checkin_expires_at": _iso_or_none(checkin_expires_at),
         "active_window_start": _iso_or_none(watch.get("active_window_start")),
         "active_window_end": _iso_or_none(watch.get("active_window_end")),
         "next_scrape_at": _iso_or_none(watch.get("next_scrape_at")),
@@ -233,6 +273,9 @@ def _shape_watch(watch: dict) -> dict:
             "next_scrape_at": _iso_or_none(watch.get("next_scrape_at")),
             "last_scraped_at": _iso_or_none(watch.get("last_scraped_at")),
             "last_checked_at": _iso_or_none(watch.get("last_checked_at")),
+            "last_confirmed_at": _iso_or_none(watch.get("last_confirmed_at")),
+            "checkin_sent_at": _iso_or_none(checkin_sent_at),
+            "checkin_expires_at": _iso_or_none(checkin_expires_at),
         },
         "baseline": {
             "has_locked_baseline": bool(locked_baseline),
@@ -241,9 +284,11 @@ def _shape_watch(watch: dict) -> dict:
             "snapshot_count": history_count,
         },
         "health": {
-            "last_status": watch.get("last_status"),
+            "last_status": last_status,
             "consecutive_failures": failures,
             "circuit_breaker_tripped": (not is_active) and failures >= 3,
+            "checkin_pending": checkin_pending,
+            "auto_paused_stale": (not is_active) and last_status == "auto_paused_stale",
         },
     })
     return shaped
@@ -310,7 +355,6 @@ def _shape_notification_settings(settings: dict) -> dict:
         },
     })
     return shaped
-
 
 
 def _is_production_mode() -> bool:
@@ -452,8 +496,6 @@ def _send_otp_delivery(email: str, code: str, expires_at: datetime.datetime):
     print(f"[DEV OTP] Email={email} Code={code} Expires={expires_at.isoformat()} UTC")
 
 
-
-
 def _extract_session_token(
     authorization: Optional[str],
     cookie_token: Optional[str],
@@ -521,6 +563,48 @@ def _prune_stale_scan_cooldowns(now_ts: float):
     ]
     for k in stale_keys:
         _last_scan_trigger_ts.pop(k, None)
+
+
+def _resolve_schedule_fields(
+    message_or_intent: str,
+    target_url: str,
+    eval_result: Optional[dict] = None,
+    explicit_start: Optional[str] = None,
+    explicit_end: Optional[str] = None,
+    explicit_tz: Optional[str] = None,
+) -> dict:
+    if explicit_start and explicit_end and explicit_tz:
+        return {
+            "active_window_start": explicit_start,
+            "active_window_end": explicit_end,
+            "source_timezone": explicit_tz,
+        }
+
+    if not has_schedule_cues(message_or_intent):
+        defaults = infer_default_schedule(target_url)
+        return {
+            "active_window_start": explicit_start or defaults["active_window_start"],
+            "active_window_end": explicit_end or defaults["active_window_end"],
+            "source_timezone": explicit_tz or defaults["source_timezone"],
+        }
+
+    if eval_result and eval_result.get("active_window_start") and eval_result.get("active_window_end") and eval_result.get("source_timezone"):
+        return {
+            "active_window_start": explicit_start or eval_result["active_window_start"],
+            "active_window_end": explicit_end or eval_result["active_window_end"],
+            "source_timezone": explicit_tz or eval_result["source_timezone"],
+        }
+
+    inferred = extract_watch_parameters(
+        f"Intent: {message_or_intent} URL: {target_url}",
+        target_url=target_url,
+    ) or {}
+    defaults = infer_default_schedule(target_url)
+    return {
+        "active_window_start": explicit_start or inferred.get("active_window_start") or defaults["active_window_start"],
+        "active_window_end": explicit_end or inferred.get("active_window_end") or defaults["active_window_end"],
+        "source_timezone": explicit_tz or inferred.get("source_timezone") or defaults["source_timezone"],
+    }
 
 
 @app.on_event("startup")
@@ -608,7 +692,6 @@ def get_me(current_user: dict = Depends(get_current_user)):
     }
 
 
-
 @app.post("/auth/logout")
 def logout(
     response: Response,
@@ -647,11 +730,23 @@ async def chat_intake(
     payload: ChatIntakeRequest,
     current_user: dict = Depends(get_current_user),
 ):
-    """Validates intent, optionally verifies URL & creates a watch if capacity allows."""
+    """Validates intent, optionally verifies URL in parallel, and creates a watch if capacity allows."""
     user_id = current_user["id"]
+    url_match = re.search(r"(https?://[^\s]+)", payload.message)
+    candidate_url = (payload.url or (url_match.group(1) if url_match else "")).strip()
 
-    within_limit = await asyncio.to_thread(check_user_limit, user_id)
-    eval_result = await asyncio.to_thread(validate_and_format_intent, payload.message)
+    if candidate_url:
+        within_limit, eval_result, url_check_result = await asyncio.gather(
+            asyncio.to_thread(check_user_limit, user_id),
+            asyncio.to_thread(validate_and_format_intent, payload.message),
+            asyncio.to_thread(check_url_with_protection, candidate_url),
+        )
+    else:
+        within_limit, eval_result = await asyncio.gather(
+            asyncio.to_thread(check_user_limit, user_id),
+            asyncio.to_thread(validate_and_format_intent, payload.message),
+        )
+        url_check_result = None
 
     if not eval_result.get("is_valid"):
         return {
@@ -662,8 +757,6 @@ async def chat_intake(
         }
 
     clean_intent = eval_result.get("formatted_intent") or payload.message.strip()
-    url_match = re.search(r"(https?://[^\s]+)", payload.message)
-    candidate_url = (payload.url or (url_match.group(1) if url_match else "")).strip()
 
     if not candidate_url:
         return {
@@ -673,7 +766,7 @@ async def chat_intake(
             "max_active_watches": config.MAX_ACTIVE_WATCHES_PER_USER,
         }
 
-    ok, checked_url_or_err = await asyncio.to_thread(check_url, candidate_url)
+    ok, checked_url_or_err, protection = url_check_result
     if not ok:
         raise HTTPException(status_code=400, detail=checked_url_or_err)
 
@@ -684,8 +777,12 @@ async def chat_intake(
         )
 
     schedule_info = await asyncio.to_thread(
-        extract_watch_parameters, f"Intent: {clean_intent} URL: {checked_url_or_err}"
-    ) or {}
+        _resolve_schedule_fields,
+        payload.message,
+        checked_url_or_err,
+        eval_result,
+    )
+    protection_warning = _build_protection_warning(protection)
 
     try:
         watch_id = await asyncio.to_thread(
@@ -696,6 +793,8 @@ async def chat_intake(
             active_window_start=schedule_info.get("active_window_start"),
             active_window_end=schedule_info.get("active_window_end"),
             source_timezone=schedule_info.get("source_timezone"),
+            protection_provider=protection_warning["provider"] if protection_warning else None,
+            protection_status_code=protection_warning["status_code"] if protection_warning else None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -707,6 +806,7 @@ async def chat_intake(
         "watch_id": watch_id,
         "formatted_intent": clean_intent,
         "target_url": checked_url_or_err,
+        "protection_warning": protection_warning,
         "schedule": {
             "active_window_start": schedule_info.get("active_window_start"),
             "active_window_end": schedule_info.get("active_window_end"),
@@ -740,21 +840,31 @@ async def create_watch(
 ):
     user_id = current_user["id"]
 
-    if not await asyncio.to_thread(check_user_limit, user_id):
+    within_limit, url_check_result = await asyncio.gather(
+        asyncio.to_thread(check_user_limit, user_id),
+        asyncio.to_thread(check_url_with_protection, payload.target_url.strip()),
+    )
+
+    if not within_limit:
         raise HTTPException(
             status_code=409,
             detail=f"Active watch limit reached ({config.MAX_ACTIVE_WATCHES_PER_USER}/{config.MAX_ACTIVE_WATCHES_PER_USER}).",
         )
 
-    ok, checked_url_or_err = await asyncio.to_thread(check_url, payload.target_url.strip())
+    ok, checked_url_or_err, protection = url_check_result
     if not ok:
         raise HTTPException(status_code=400, detail=checked_url_or_err)
 
-    inferred = {}
-    if not (payload.active_window_start and payload.active_window_end and payload.source_timezone):
-        inferred = await asyncio.to_thread(
-            extract_watch_parameters, f"Intent: {payload.intent.strip()} URL: {checked_url_or_err}"
-        ) or {}
+    schedule_info = await asyncio.to_thread(
+        _resolve_schedule_fields,
+        payload.intent.strip(),
+        checked_url_or_err,
+        None,
+        payload.active_window_start,
+        payload.active_window_end,
+        payload.source_timezone,
+    )
+    protection_warning = _build_protection_warning(protection)
 
     try:
         watch_id = await asyncio.to_thread(
@@ -762,15 +872,21 @@ async def create_watch(
             user_id=user_id,
             intent=payload.intent.strip(),
             target_url=checked_url_or_err,
-            active_window_start=payload.active_window_start or inferred.get("active_window_start"),
-            active_window_end=payload.active_window_end or inferred.get("active_window_end"),
-            source_timezone=payload.source_timezone or inferred.get("source_timezone"),
+            active_window_start=schedule_info.get("active_window_start"),
+            active_window_end=schedule_info.get("active_window_end"),
+            source_timezone=schedule_info.get("source_timezone"),
+            protection_provider=protection_warning["provider"] if protection_warning else None,
+            protection_status_code=protection_warning["status_code"] if protection_warning else None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     trigger_daemon_wake()
-    return {"status": "created", "watch_id": watch_id}
+    return {
+        "status": "created",
+        "watch_id": watch_id,
+        "protection_warning": protection_warning,
+    }
 
 
 SCAN_NOW_COOLDOWN_SECONDS = 300  # 5 minutes per watch
@@ -819,6 +935,32 @@ def scan_watch_now(
     _last_scan_trigger_ts[key] = now_ts
     trigger_daemon_wake()
     return {"status": "queued", "watch_id": watch_id, "cooldown_seconds": SCAN_NOW_COOLDOWN_SECONDS}
+
+
+@app.post("/watches/{watch_id}/confirm-active")
+def confirm_watch_still_active(
+    watch_id: int,
+    current_user: dict = Depends(get_current_user),
+):
+    """Confirms a watch is still wanted during/after the 25-day check-in lifecycle."""
+    user_id = current_user["id"]
+    watches = get_user_prompts(user_id)
+    watch = next((w for w in watches if w.get("id") == watch_id), None)
+    if not watch:
+        raise HTTPException(status_code=404, detail="Watch not found.")
+
+    was_active = watch.get("is_active") == 1
+    if not was_active and not check_user_limit(user_id):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Active watch limit reached ({config.MAX_ACTIVE_WATCHES_PER_USER}/{config.MAX_ACTIVE_WATCHES_PER_USER}).",
+        )
+
+    if not confirm_watch_active(user_id, watch_id):
+        raise HTTPException(status_code=404, detail="Watch not found.")
+
+    trigger_daemon_wake()
+    return {"status": "confirmed_active", "watch_id": watch_id}
 
 
 @app.post("/watches/{watch_id}/pause")
@@ -962,7 +1104,6 @@ def patch_notification_settings(
     if not updated:
         raise HTTPException(status_code=404, detail="User settings not found.")
     return _shape_notification_settings(updated)
-
 
 
 @app.post("/issues")

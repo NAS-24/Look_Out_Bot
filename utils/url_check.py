@@ -1,10 +1,18 @@
+from __future__ import annotations
+
 import ipaddress
 import socket
+import time
+from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import requests
 
 MAX_REDIRECTS = 5
+REQUEST_TIMEOUT_SECONDS = 5.0
+URL_CHECK_CACHE_TTL_SECONDS = 120.0
+_URL_CHECK_CACHE: dict[str, tuple[float, tuple[bool, str, dict[str, Any] | None]]] = {}
+
 REQUEST_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -68,8 +76,7 @@ def _validate_target_host(url: str) -> tuple[bool, str]:
     return True, url
 
 
-def check_url(raw: str) -> tuple[bool, str]:
-    """Returns (True, clean_url) or (False, message_for_user)."""
+def _normalize_candidate_url(raw: str) -> tuple[bool, str]:
     url = (raw or "").strip()
     if not url or " " in url or "." not in url:
         return False, "That doesn't look like a web address."
@@ -80,7 +87,22 @@ def check_url(raw: str) -> tuple[bool, str]:
     if not urlparse(url).netloc:
         return False, "That doesn't look like a web address."
 
-    current_url = url
+    return True, url
+
+
+def _check_url_internal(raw: str) -> tuple[bool, str, dict[str, Any] | None]:
+    """Validates URL/SSRF/redirects and inspects the final response for WAF signals in one pass."""
+    valid_fmt, normalized_or_msg = _normalize_candidate_url(raw)
+    if not valid_fmt:
+        return False, normalized_or_msg, None
+
+    cache_key = normalized_or_msg.lower()
+    now = time.monotonic()
+    cached = _URL_CHECK_CACHE.get(cache_key)
+    if cached and cached[0] > now:
+        return cached[1]
+
+    current_url = normalized_or_msg
     session = requests.Session()
     session.headers.update(REQUEST_HEADERS)
 
@@ -88,28 +110,48 @@ def check_url(raw: str) -> tuple[bool, str]:
         for _ in range(MAX_REDIRECTS + 1):
             host_ok, host_msg = _validate_target_host(current_url)
             if not host_ok:
-                return False, host_msg
+                result = (False, host_msg, None)
+                _URL_CHECK_CACHE[cache_key] = (now + 30.0, result)
+                return result
 
             resp = session.get(
                 current_url,
-                timeout=10,
+                timeout=REQUEST_TIMEOUT_SECONDS,
                 allow_redirects=False,
             )
 
             if resp.status_code in (301, 302, 303, 307, 308):
                 location = resp.headers.get("Location")
                 if not location:
-                    return False, "I couldn't reach that address. Check it and send it again."
+                    return False, "I couldn't reach that address. Check it and send it again.", None
                 current_url = urljoin(current_url, location)
                 continue
 
             if resp.status_code in (404, 410):
-                return False, f"That page doesn't exist (error {resp.status_code}). Send a working link."
+                result = (False, f"That page doesn't exist (error {resp.status_code}). Send a working link.", None)
+                _URL_CHECK_CACHE[cache_key] = (now + 30.0, result)
+                return result
 
-            return True, current_url
+            from scraper.waftag import detect_protection_from_response
 
-        return False, "Too many redirects while checking that address."
+            protection = detect_protection_from_response(resp)
+            result = (True, current_url, protection)
+            _URL_CHECK_CACHE[cache_key] = (now + URL_CHECK_CACHE_TTL_SECONDS, result)
+            return result
+
+        return False, "Too many redirects while checking that address.", None
     except requests.RequestException:
-        return False, "I couldn't reach that address. Check it and send it again."
+        return False, "I couldn't reach that address. Check it and send it again.", None
     finally:
         session.close()
+
+
+def check_url(raw: str) -> tuple[bool, str]:
+    """Returns (True, clean_url) or (False, message_for_user)."""
+    ok, result, _ = _check_url_internal(raw)
+    return ok, result
+
+
+def check_url_with_protection(raw: str) -> tuple[bool, str, dict[str, Any] | None]:
+    """Returns (True, clean_url, protection_dict) using a single fetch."""
+    return _check_url_internal(raw)

@@ -89,16 +89,40 @@ def _handle_route(route):
     route.continue_()
 
 
-def fetch_html(url: str, max_retries: int = 2) -> str:
+def _is_waf_interstitial_html(raw_html: str) -> bool:
+    """Detects common bot/WAF interstitials so retries aren't wasted on hard blocks."""
+    if not raw_html:
+        return True
+    if len(raw_html) < 500:
+        return True
+    lower = raw_html[:24_000].lower()
+    markers = (
+        "click the button below to continue shopping",
+        "not a robot",
+        "cf-browser-verification",
+        "attention required! | cloudflare",
+        "datadome",
+        "px-captcha",
+        "perimeterx",
+        "incapsula",
+        "akamai bot manager",
+        "enable javascript and cookies",
+    )
+    return any(marker in lower for marker in markers)
+
+
+def fetch_html_with_status(url: str, max_retries: int = 2) -> dict:
     """
-    Fetches the HTML of a page using a headless browser.
-    Includes built-in retries, egress/redirect checks, container flags, and HTTP status validation.
+    Fetches HTML and classifies outcome so callers can distinguish WAF/bot blocks
+    from dead targets or transient errors.
     """
     if not _is_safe_navigation_url(url):
         print(f"  -> Scraper Security: Rejected unsafe target URL before launch: {url}")
-        return ""
+        return {"html": "", "status_code": None, "outcome": "blocked_ssrf"}
 
     raw_html = ""
+    last_status = None
+    outcome = "error"
     browser = None
     context = None
 
@@ -121,46 +145,49 @@ def fetch_html(url: str, max_retries: int = 2) -> str:
             )
             context.route("**/*", _handle_route)
             page = context.new_page()
-            page.set_default_timeout(45000)
+            page.set_default_timeout(30000)
 
             for attempt in range(max_retries + 1):
                 try:
-                    response = page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                    response = page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                    last_status = response.status if response else None
 
-                    if response and response.status >= 400:
-                        status = response.status
-                        print(f"  -> Scraper Warning: Target returned HTTP {status} (Attempt {attempt + 1})")
-                        retryable = status == 429 or status >= 500
+                    if last_status is not None and last_status >= 400:
+                        print(f"  -> Scraper Warning: Target returned HTTP {last_status} (Attempt {attempt + 1})")
+                        if last_status in (401, 403, 407, 429, 503):
+                            outcome = "waf_blocked"
+                        else:
+                            outcome = "http_error"
+
+                        retryable = last_status == 429 or last_status >= 500
                         if retryable and attempt < max_retries:
-                            time.sleep(3 * (attempt + 1))
+                            time.sleep(2 * (attempt + 1))
                             continue
                         print("  -> Scraper Error: Stopping on non-retryable or exhausted HTTP error.")
                         raw_html = ""
                         break
 
-                    page.wait_for_timeout(3000)
+                    page.wait_for_timeout(2000)
                     raw_html = page.content()
-                    raw_lower = raw_html.lower()
 
-                    if (
-                        len(raw_html) < 500
-                        or "click the button below to continue shopping" in raw_lower
-                        or "not a robot" in raw_lower
-                    ):
+                    if _is_waf_interstitial_html(raw_html):
                         print(f"  -> Scraper Warning: Interstitial or bot-check detected (Attempt {attempt + 1})")
+                        outcome = "waf_blocked"
                         if attempt < max_retries:
-                            time.sleep(3 * (attempt + 1))
+                            time.sleep(2 * (attempt + 1))
                             continue
                         print("  -> Scraper Error: Max retries reached on interstitial.")
                         raw_html = ""
                         break
 
+                    outcome = "ok"
                     break
 
                 except Exception as exc:
                     print(f"  -> Engine Exception: Failed to fetch {url}. Reason: {exc} (Attempt {attempt + 1})")
+                    outcome = "network_error"
                     if attempt < max_retries:
-                        time.sleep(3 * (attempt + 1))
+                        time.sleep(2 * (attempt + 1))
                     else:
                         raw_html = ""
                         break
@@ -174,4 +201,13 @@ def fetch_html(url: str, max_retries: int = 2) -> str:
             except Exception:
                 pass
 
-    return raw_html
+    return {"html": raw_html, "status_code": last_status, "outcome": outcome}
+
+
+def fetch_html(url: str, max_retries: int = 2) -> str:
+    """
+    Fetches the HTML of a page using a headless browser.
+    Preserves backward compatibility with callers expecting a raw HTML string.
+    """
+    result = fetch_html_with_status(url, max_retries=max_retries)
+    return result["html"]

@@ -34,7 +34,8 @@ import {
   Search,
   FileText,
   BookOpen,
-  Bug
+  Bug,
+  PlayCircle
 } from 'lucide-react';
 
 const API_BASE_URL = (
@@ -192,6 +193,29 @@ const SAMPLE_PROMPTS = [
   }
 ];
 
+const HOW_TO_RECIPES = [
+  {
+    title: 'Registration & Cohort Drops',
+    desc: 'Great for hackathons, fellowships, or waitlist openings.',
+    prompt: 'Alert me when Flipkart GRiD registrations open on https://unstop.com/'
+  },
+  {
+    title: 'Price & Stock Monitoring',
+    desc: 'Tracks meaningful listing updates without reacting to ads.',
+    prompt: 'Watch https://www.amazon.in for stock or price drops below ₹4,000'
+  },
+  {
+    title: 'Official Notices & Releases',
+    desc: 'Watches exam PDFs, changelogs, or policy edits.',
+    prompt: 'Notify me if a new release note appears on https://www.python.org/'
+  },
+  {
+    title: 'Time-Windowed Checks',
+    desc: 'Include business hours or time zones when a portal updates on a schedule.',
+    prompt: 'Check https://upsc.gov.in between 09:00 and 20:00 IST for new notices'
+  }
+];
+
 function formatTimestamp(isoStr) {
   if (!isoStr) return '—';
   const dt = new Date(isoStr);
@@ -239,8 +263,32 @@ function formatDisplayUrl(rawUrl) {
   }
 }
 
+const ProtectionWarningBanner = ({ warning, compact = false }) => {
+  if (!warning?.protected) return null;
+  const provider = warning.provider || 'WAF / Challenge';
+  const message =
+    warning.message ||
+    "This site blocks bots and our dev is broke (₹0 proxy budget) — we'll try, may fail sometimes.";
+
+  return (
+    <div
+      className={`rounded-lg bg-[#F48225]/10 border border-[#F48225]/35 text-[#FDBA74] ${
+        compact ? 'px-2.5 py-1.5 text-[11px]' : 'px-3 py-2 text-xs'
+      }`}
+    >
+      <div className="flex items-start gap-2">
+        <AlertCircle className="w-3.5 h-3.5 text-[#F48225] shrink-0 mt-0.5" />
+        <div className="min-w-0">
+          <span className="font-semibold text-[#F48225] mr-1.5">{provider}</span>
+          <span className="break-words">{message}</span>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState('chat'); // 'chat' | 'watches' | 'alerts' | 'settings' | 'about'
+  const [activeTab, setActiveTab] = useState('chat'); // 'chat' | 'watches' | 'alerts' | 'how-to-use' | 'settings' | 'about'
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   // Auth state
@@ -263,7 +311,9 @@ export default function App() {
   const [scanningWatchIds, setScanningWatchIds] = useState({});
   const [queuedScanNoticeIds, setQueuedScanNoticeIds] = useState({});
   const [togglingWatchIds, setTogglingWatchIds] = useState({});
+  const [checkinActionWatchIds, setCheckinActionWatchIds] = useState({});
   const [copiedWatchId, setCopiedWatchId] = useState(null);
+  const [copiedRecipeIdx, setCopiedRecipeIdx] = useState(null);
 
   // Track in-flight mutations so stale/fast refetches never clobber optimistic state
   const pendingActionWatchIdsRef = useRef({});
@@ -271,12 +321,11 @@ export default function App() {
 
   // Issue box state
   const [issueBoxOpen, setIssueBoxOpen] = useState(false);
-  const [issueEnv, setIssueEnv] = useState(IS_PRODUCTION ? 'production' : 'test');
+  const [issueEnv] = useState(IS_PRODUCTION ? 'production' : 'test');
   const [issueNote, setIssueNote] = useState('');
   const [issueCopied, setIssueCopied] = useState(false);
   const [submittingIssue, setSubmittingIssue] = useState(false);
   const [issueFeedback, setIssueFeedback] = useState(null);
-
 
   // History state (shaped by GET /watches/{watch_id}/history)
   const [expandedHistoryId, setExpandedHistoryId] = useState(null);
@@ -544,6 +593,7 @@ export default function App() {
             type: 'watch_created',
             backendWatchId: created.watch_id,
             personalNum,
+            protectionWarning: created.protection_warning || null,
             text: `Watch #${personalNum} created for "${pendingIntent}" on ${urlOnlyMatch[1]}. Initial baseline scan queued.`,
             timestamp: nowTime
           }
@@ -592,6 +642,7 @@ export default function App() {
             type: 'watch_created',
             backendWatchId: intake.watch_id,
             personalNum,
+            protectionWarning: intake.protection_warning || null,
             text: `Watch #${personalNum} created for "${intake.formatted_intent}" (${intake.target_url}).`,
             timestamp: nowTime
           }
@@ -647,13 +698,12 @@ export default function App() {
     }
   };
 
-
   const handleToggleWatchStatus = async (watch) => {
     const watchId = watch.watch_id ?? watch.id;
     if (togglingWatchIds[watchId]) return;
 
     setWatchBannerWarning(null);
-    const wasPaused = Boolean(watch.is_paused ?? watch.status === 'paused');
+    const wasPaused = Boolean(watch.is_paused ?? watch.status !== 'active');
     const nextPaused = !wasPaused;
     const prevSnapshot = {
       status: watch.status,
@@ -681,6 +731,7 @@ export default function App() {
       await apiFetch(`/watches/${watchId}/${wasPaused ? 'resume' : 'pause'}`, {
         method: 'POST'
       });
+      await fetchWatches();
     } catch (err) {
       setWatches((prev) =>
         prev.map((w) => ((w.watch_id ?? w.id) === watchId ? { ...w, ...prevSnapshot } : w))
@@ -690,6 +741,26 @@ export default function App() {
     } finally {
       delete pendingActionWatchIdsRef.current[watchId];
       setTogglingWatchIds((prev) => {
+        const next = { ...prev };
+        delete next[watchId];
+        return next;
+      });
+    }
+  };
+
+  const handleConfirmWatchActive = async (watch) => {
+    const watchId = watch.watch_id ?? watch.id;
+    if (checkinActionWatchIds[watchId]) return;
+
+    setWatchBannerWarning(null);
+    setCheckinActionWatchIds((prev) => ({ ...prev, [watchId]: true }));
+    try {
+      await apiFetch(`/watches/${watchId}/confirm-active`, { method: 'POST' });
+      await fetchWatches();
+    } catch (err) {
+      setWatchBannerWarning(err.message);
+    } finally {
+      setCheckinActionWatchIds((prev) => {
         const next = { ...prev };
         delete next[watchId];
         return next;
@@ -799,6 +870,18 @@ export default function App() {
     }
   };
 
+  const handleCopyRecipe = async (idx, promptText) => {
+    try {
+      await navigator.clipboard.writeText(promptText);
+      setCopiedRecipeIdx(idx);
+      setTimeout(() => {
+        setCopiedRecipeIdx((prev) => (prev === idx ? null : prev));
+      }, 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
   const handleCopyIssueSummary = async () => {
     const summary = [
       `Env: ${issueEnv.toUpperCase()}`,
@@ -876,8 +959,14 @@ export default function App() {
     }
   };
 
-    const handleToggleChannel = async (fieldName, nextChecked) => {
+  const handleToggleChannel = async (fieldName, nextChecked) => {
     if (!settings) return;
+    if (fieldName === 'telegram_enabled' && nextChecked && !settings.channels?.telegram?.linked) {
+      setSettingsError('');
+      setSettingsStatus('Connect your Telegram account first — use "Connect Telegram" below to pair.');
+      return;
+    }
+
     const previousSettings = { ...settings };
     const optimisticSettings = { ...settings, [fieldName]: nextChecked };
 
@@ -928,9 +1017,12 @@ export default function App() {
     }
   };
 
-
   const capacityPercent =
     maxActiveWatches > 0 ? Math.min(100, (activeWatchesCount / maxActiveWatches) * 100) : 0;
+
+  const staleAttentionCount = watches.filter(
+    (w) => w.checkin_pending || w.health?.auto_paused_stale || w.status === 'stale_paused'
+  ).length;
 
   if (authLoading) {
     return (
@@ -1035,13 +1127,19 @@ export default function App() {
 
   const navItems = [
     { id: 'chat', label: 'Chat', icon: MessageSquare },
-    { id: 'watches', label: 'My Watches', icon: Layers, badge: activeWatchesCount },
+    {
+      id: 'watches',
+      label: 'My Watches',
+      icon: Layers,
+      badge: staleAttentionCount > 0 ? staleAttentionCount : activeWatchesCount
+    },
     {
       id: 'alerts',
       label: 'Alerts',
       icon: Bell,
       badge: alerts.length > 0 ? alerts.length : null
     },
+    { id: 'how-to-use', label: 'How to Use', icon: BookOpen },
     { id: 'settings', label: 'Settings', icon: Settings },
     { id: 'about', label: 'About', icon: Info }
   ];
@@ -1175,77 +1273,76 @@ export default function App() {
 
       {/* Main Stage */}
       <main className="flex-1 min-w-0 relative z-10 flex flex-col h-screen pt-14 lg:pt-0 overflow-hidden">
-             {issueBoxOpen && (
-                <div className="mx-4 sm:mx-8 lg:mx-12 mt-4 bg-[#161619] border border-[#F48225]/35 rounded-xl p-4 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-xs font-semibold text-white">
-                      <Bug className="w-4 h-4 text-[#F48225]" />
-                      <span>Report an Issue or Feedback</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIssueFeedback(null);
-                        setIssueBoxOpen(false);
-                      }}
-                      className="p-1 text-[#8E929B] hover:text-white"
-                      aria-label="Close Issue Box"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  </div>
+        {issueBoxOpen && (
+          <div className="mx-4 sm:mx-8 lg:mx-12 mt-4 bg-[#161619] border border-[#F48225]/35 rounded-xl p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                <Bug className="w-4 h-4 text-[#F48225]" />
+                <span>Report an Issue or Feedback</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setIssueFeedback(null);
+                  setIssueBoxOpen(false);
+                }}
+                className="p-1 text-[#8E929B] hover:text-white"
+                aria-label="Close Issue Box"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
 
-                  <textarea
-                    rows={2}
-                    value={issueNote}
-                    onChange={(e) => setIssueNote(e.target.value)}
-                    placeholder="Describe a bug, broken watch, or feedback..."
-                    className="w-full bg-[#111113] border border-white/[0.08] focus:border-[#F48225] rounded-lg px-3 py-2 text-xs text-white placeholder-[#6E727D] focus:outline-none"
-                  />
+            <textarea
+              rows={2}
+              value={issueNote}
+              onChange={(e) => setIssueNote(e.target.value)}
+              placeholder="Describe a bug, broken watch, or feedback..."
+              className="w-full bg-[#111113] border border-white/[0.08] focus:border-[#F48225] rounded-lg px-3 py-2 text-xs text-white placeholder-[#6E727D] focus:outline-none"
+            />
 
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span
-                      className={`text-[11px] ${
-                        issueFeedback
-                          ? issueFeedback.ok
-                            ? 'text-emerald-400'
-                            : 'text-red-400'
-                          : 'text-[#8E929B]'
-                      }`}
-                    >
-                      {issueFeedback ? issueFeedback.text : 'Saved to Look Out and forwarded to the developer.'}
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={handleCopyIssueSummary}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#222228] hover:bg-[#2C2C34] text-xs font-medium text-white border border-white/[0.08]"
-                      >
-                        {issueCopied ? (
-                          <>
-                            <Check className="w-3.5 h-3.5 text-emerald-400" />
-                            <span className="text-emerald-400">Copied</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3.5 h-3.5 text-[#F48225]" />
-                            <span>Copy</span>
-                          </>
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!issueNote.trim() || submittingIssue}
-                        onClick={handleSubmitIssue}
-                        className="px-3 py-1.5 rounded-lg bg-[#F48225] hover:bg-[#FB923C] disabled:opacity-40 text-[#111113] text-xs font-semibold transition-colors"
-                      >
-                        {submittingIssue ? 'Submitting...' : 'Submit Feedback'}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
-
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span
+                className={`text-[11px] ${
+                  issueFeedback
+                    ? issueFeedback.ok
+                      ? 'text-emerald-400'
+                      : 'text-red-400'
+                    : 'text-[#8E929B]'
+                }`}
+              >
+                {issueFeedback ? issueFeedback.text : 'Saved to Look Out and forwarded to the developer.'}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleCopyIssueSummary}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#222228] hover:bg-[#2C2C34] text-xs font-medium text-white border border-white/[0.08]"
+                >
+                  {issueCopied ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      <span className="text-emerald-400">Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5 text-[#F48225]" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  disabled={!issueNote.trim() || submittingIssue}
+                  onClick={handleSubmitIssue}
+                  className="px-3 py-1.5 rounded-lg bg-[#F48225] hover:bg-[#FB923C] disabled:opacity-40 text-[#111113] text-xs font-semibold transition-colors"
+                >
+                  {submittingIssue ? 'Submitting...' : 'Submit Feedback'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* ================= TAB 1: CHAT ================= */}
         {activeTab === 'chat' && (
@@ -1314,22 +1411,25 @@ export default function App() {
                         <p className="break-words [overflow-wrap:anywhere]">{msg.text}</p>
 
                         {msg.type === 'watch_created' && (
-                          <div className="mt-3 pt-2.5 border-t border-white/[0.07] flex flex-wrap items-center justify-between gap-3">
-                            <span className="text-xs text-[#F48225] font-medium flex items-center gap-1.5 tabular-nums">
-                              <CheckCircle2 className="w-3.5 h-3.5" />
-                              <span>
-                                {livePersonalNum ? `Watch #${livePersonalNum} active` : 'Watch active'}
+                          <div className="mt-3 space-y-2.5">
+                            <ProtectionWarningBanner warning={msg.protectionWarning} compact />
+                            <div className="pt-2.5 border-t border-white/[0.07] flex flex-wrap items-center justify-between gap-3">
+                              <span className="text-xs text-[#F48225] font-medium flex items-center gap-1.5 tabular-nums">
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                <span>
+                                  {livePersonalNum ? `Watch #${livePersonalNum} active` : 'Watch active'}
+                                </span>
                               </span>
-                            </span>
-                            <button
-                              onClick={() => {
-                                fetchWatches();
-                                setActiveTab('watches');
-                              }}
-                              className="px-3 py-1.5 rounded-lg bg-[#1E1E23] hover:bg-[#26262D] text-[#F48225] border border-[#F48225]/35 text-xs font-medium transition-colors"
-                            >
-                              View in My Watches →
-                            </button>
+                              <button
+                                onClick={() => {
+                                  fetchWatches();
+                                  setActiveTab('watches');
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-[#1E1E23] hover:bg-[#26262D] text-[#F48225] border border-[#F48225]/35 text-xs font-medium transition-colors"
+                              >
+                                View in My Watches →
+                              </button>
+                            </div>
                           </div>
                         )}
 
@@ -1401,7 +1501,7 @@ export default function App() {
                     placeholder={
                       pendingIntent
                         ? `Paste URL for "${pendingIntent}"...`
-                        : 'Describe what you want to watch...'
+                        : 'Watch https://example.com for openings or price drops...'
                     }
                     className="flex-1 min-w-0 bg-transparent text-sm text-white placeholder-[#767A85] focus:outline-none py-1.5"
                   />
@@ -1426,6 +1526,19 @@ export default function App() {
                     <Send className="w-4 h-4 stroke-[2.2]" />
                   </button>
                 </form>
+
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#7E828C]">
+                  <span>
+                    Tip: Include a <code className="text-[#D1D5DB]">https://</code> link in one message for fastest setup.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('how-to-use')}
+                    className="text-[#F48225] hover:underline font-medium"
+                  >
+                    Prompt recipes & guide →
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -1499,6 +1612,9 @@ export default function App() {
                     const watchId = watch.watch_id ?? watch.id;
                     const personalWatchNumber = index + 1;
                     const isActive = watch.status === 'active' || watch.is_active === 1;
+                    const isStalePaused = watch.status === 'stale_paused' || watch.health?.auto_paused_stale;
+                    const isCheckinPending = Boolean(watch.checkin_pending);
+                    const isCheckinBusy = Boolean(checkinActionWatchIds[watchId]);
                     const isHistoryOpen = expandedHistoryId === watchId;
                     const isScanning = Boolean(scanningWatchIds[watchId]);
                     const isScanQueued = Boolean(queuedScanNoticeIds[watchId]);
@@ -1514,7 +1630,11 @@ export default function App() {
                       <div
                         key={watchId}
                         className={`bg-[#161619] border rounded-xl p-5 ${
-                          isActive ? 'border-white/[0.09]' : 'border-white/[0.06] opacity-85'
+                          isCheckinPending || isStalePaused
+                            ? 'border-[#F48225]/45'
+                            : isActive
+                            ? 'border-white/[0.09]'
+                            : 'border-white/[0.06] opacity-85'
                         }`}
                       >
                         <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
@@ -1524,16 +1644,28 @@ export default function App() {
                                 className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md text-xs font-medium ${
                                   isActive
                                     ? 'bg-[#F48225]/10 text-[#F48225] border border-[#F48225]/30'
+                                    : isStalePaused
+                                    ? 'bg-amber-500/10 text-amber-300 border border-amber-500/35'
                                     : 'bg-white/[0.04] text-[#9CA3AF] border border-white/[0.08]'
                                 }`}
                               >
                                 <span
                                   className={`w-1.5 h-1.5 rounded-full ${
-                                    isActive ? 'bg-[#F48225]' : 'bg-[#6B7280]'
+                                    isActive
+                                      ? 'bg-[#F48225]'
+                                      : isStalePaused
+                                      ? 'bg-amber-400'
+                                      : 'bg-[#6B7280]'
                                   }`}
                                 />
-                                {isActive ? 'Active' : 'Paused'}
+                                {isActive ? 'Active' : isStalePaused ? 'Paused (Stale)' : 'Paused'}
                               </span>
+
+                              {isCheckinPending && (
+                                <span className="px-2 py-0.5 rounded-md text-[11px] font-medium bg-[#F48225]/15 text-[#FDBA74] border border-[#F48225]/40">
+                                  Check-In Due
+                                </span>
+                              )}
 
                               {healthInfo.circuit_breaker_tripped && (
                                 <span className="px-2 py-0.5 rounded-md text-[11px] font-medium bg-red-500/10 text-red-300 border border-red-500/30">
@@ -1545,6 +1677,47 @@ export default function App() {
                                 #{personalWatchNumber} · {watch.intent}
                               </h3>
                             </div>
+
+                            {(isCheckinPending || isStalePaused) && (
+                              <div className="rounded-lg bg-[#F48225]/10 border border-[#F48225]/35 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                <div className="text-xs text-[#FDBA74]">
+                                  {isCheckinPending ? (
+                                    <>
+                                      <span className="font-semibold text-[#F48225]">Still watching?</span>{' '}
+                                      25-day check-in pending
+                                      {watch.checkin_expires_at
+                                        ? ` · auto-pauses ${formatTimestamp(watch.checkin_expires_at)}`
+                                        : ''}.
+                                    </>
+                                  ) : (
+                                    <>
+                                      <span className="font-semibold text-[#F48225]">Auto-paused after 25-day check-in.</span>{' '}
+                                      Confirm to keep watching and reset your 25-day window.
+                                    </>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <button
+                                    type="button"
+                                    disabled={isCheckinBusy}
+                                    onClick={() => handleConfirmWatchActive(watch)}
+                                    className="px-3 py-1.5 rounded-lg bg-[#F48225] hover:bg-[#FB923C] disabled:opacity-50 text-[#111113] text-xs font-semibold transition-colors"
+                                  >
+                                    {isCheckinBusy ? 'Updating...' : 'Keep Watching'}
+                                  </button>
+                                  {isActive && (
+                                    <button
+                                      type="button"
+                                      disabled={isToggling}
+                                      onClick={() => handleToggleWatchStatus(watch)}
+                                      className="px-3 py-1.5 rounded-lg bg-[#1C1C21] hover:bg-[#25252C] text-[#E5E7EB] border border-white/[0.1] text-xs font-medium transition-colors"
+                                    >
+                                      Pause
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            )}
 
                             <div className="flex flex-wrap items-center gap-2 min-w-0">
                               <a
@@ -1585,6 +1758,10 @@ export default function App() {
                                 )}
                               </button>
                             </div>
+
+                            {watch.protection_warning?.protected && (
+                              <ProtectionWarningBanner warning={watch.protection_warning} compact />
+                            )}
 
                             <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-1">
                               <div className="bg-[#111113] border border-white/[0.06] rounded-lg px-3 py-2.5">
@@ -1824,7 +2001,102 @@ export default function App() {
           </div>
         )}
 
-        {/* ================= TAB 4: SETTINGS ================= */}
+        {/* ================= TAB 4: HOW TO USE ================= */}
+        {activeTab === 'how-to-use' && (
+          <div className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden px-4 sm:px-8 lg:px-12 py-8">
+            <div className="max-w-4xl mx-auto space-y-6">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-xl font-bold text-white flex items-center gap-2.5">
+                    <BookOpen className="w-5 h-5 text-[#F48225]" />
+                    <span>How to Use Look Out</span>
+                  </h2>
+                  <p className="text-sm text-[#8E929B] mt-1">
+                    Quick walkthrough, copyable prompt recipes, and alert channel setup.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    fetchSettings();
+                    setActiveTab('settings');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#161619] hover:bg-[#1F1F24] text-xs font-medium text-[#F48225] border border-[#F48225]/35 shrink-0"
+                >
+                  <Settings className="w-3.5 h-3.5" />
+                  <span>Go to Settings →</span>
+                </button>
+              </div>
+
+              {/* Embedded Demo Video Placeholder */}
+              <div className="bg-[#161619] border border-white/[0.08] rounded-xl p-6">
+                <div className="aspect-video w-full rounded-lg bg-[#111113] border border-dashed border-white/[0.14] flex flex-col items-center justify-center text-center px-6">
+                  <PlayCircle className="w-12 h-12 text-[#F48225] mb-3" />
+                  <h3 className="text-sm font-semibold text-white">
+                    60-Second Walkthrough (Demo Video Placeholder)
+                  </h3>
+                  <p className="text-xs text-[#8E929B] max-w-md mt-1.5">
+                    Drop your walkthrough video URL or embed iframe here to show intent intake, Day Zero baseline locking, and Telegram/email alerts.
+                  </p>
+                </div>
+              </div>
+
+              {/* Copyable Prompt Recipes */}
+              <div className="space-y-3">
+                <h3 className="text-sm font-semibold uppercase tracking-wider text-[#9CA3AF]">
+                  Copyable Prompt Recipes
+                </h3>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  {HOW_TO_RECIPES.map((recipe, idx) => (
+                    <div
+                      key={recipe.title}
+                      className="bg-[#161619] border border-white/[0.08] rounded-xl p-4 flex flex-col justify-between gap-3"
+                    >
+                      <div className="space-y-1.5">
+                        <div className="text-sm font-semibold text-white">{recipe.title}</div>
+                        <p className="text-xs text-[#8E929B]">{recipe.desc}</p>
+                        <code className="block text-xs font-mono text-[#FDBA74] bg-[#111113] border border-white/[0.06] rounded-lg p-2.5 mt-2 break-words">
+                          {recipe.prompt}
+                        </code>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleCopyRecipe(idx, recipe.prompt)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1C1C21] hover:bg-[#26262D] text-xs font-medium text-white border border-white/[0.08]"
+                        >
+                          {copiedRecipeIdx === idx ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-400" />
+                              <span className="text-emerald-400">Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5 text-[#F48225]" />
+                              <span>Copy Prompt</span>
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setInputText(recipe.prompt);
+                            setActiveTab('chat');
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#F48225] hover:bg-[#FB923C] text-[#111113] text-xs font-semibold"
+                        >
+                          <span>Try in Chat</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ================= TAB 5: SETTINGS ================= */}
         {activeTab === 'settings' && (
           <div className="flex-1 overflow-y-auto px-4 sm:px-8 lg:px-12 py-8">
             <div className="max-w-3xl mx-auto space-y-6">
@@ -1862,7 +2134,7 @@ export default function App() {
                       <div className="text-xs text-[#8E929B]">
                         {settings.channels?.telegram?.telegram_id
                           ? `Connected to Telegram ID ${settings.channels.telegram.telegram_id}`
-                          : 'Pair your Telegram account to receive instant watch alerts in Telegram.'}
+                          : 'Not linked yet — connect Telegram first to toggle Telegram alerts.'}
                       </div>
                     </div>
 
@@ -1879,8 +2151,14 @@ export default function App() {
                       <input
                         type="checkbox"
                         checked={Boolean(settings.telegram_enabled)}
+                        disabled={!settings.channels?.telegram?.linked}
                         onChange={(e) => handleToggleChannel('telegram_enabled', e.target.checked)}
-                        className="w-4 h-4 accent-[#F48225]"
+                        title={
+                          settings.channels?.telegram?.linked
+                            ? 'Toggle Telegram alerts'
+                            : 'Link Telegram first to enable alerts'
+                        }
+                        className="w-4 h-4 accent-[#F48225] disabled:opacity-40 disabled:cursor-not-allowed"
                       />
                     </div>
                   </div>
@@ -2006,7 +2284,6 @@ export default function App() {
                   </div>
 
                   <div className="flex justify-end">
-
                     <button
                       type="submit"
                       disabled={savingSettings}
@@ -2021,7 +2298,7 @@ export default function App() {
           </div>
         )}
 
-        {/* ================= TAB 5: ABOUT ================= */}
+        {/* ================= TAB 6: ABOUT ================= */}
         {activeTab === 'about' && (
           <div className="flex-1 overflow-y-auto px-4 sm:px-8 lg:px-12 py-8">
             <div className="max-w-3xl mx-auto">

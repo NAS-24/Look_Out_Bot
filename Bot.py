@@ -9,9 +9,10 @@ import sys
 import urllib.parse
 import urllib.request
 
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     ConversationHandler,
@@ -28,6 +29,7 @@ import config
 from database.manager import (
     add_new_watch,
     check_user_limit,
+    confirm_watch_active,
     consume_telegram_link_token,
     create_issue_report,
     delete_all_user_watches,
@@ -42,14 +44,24 @@ from database.manager import (
     trigger_watch_now,
     update_user_notification_settings,
 )
-from intelligence.evaluator import extract_watch_parameters
+from intelligence.evaluator import extract_watch_parameters, has_schedule_cues, infer_default_schedule
 from intelligence.guard import validate_and_format_intent
-from utils.url_check import check_url
+from utils.url_check import check_url_with_protection
 
 # Define state for the conversation
 WAITING_FOR_URL = 1
 WAKE_FLAG_PATH = os.path.join(ROOT_DIR, "wake_daemon.flag")
 MAX_TELEGRAM_MSG_LEN = 3800
+
+
+def build_checkin_keyboard(watch_id: int) -> InlineKeyboardMarkup:
+    """Builds 1-tap inline buttons for 25-day 'Still Watching?' check-ins."""
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("Keep Watching", callback_data=f"keep_watch:{watch_id}"),
+            InlineKeyboardButton("Pause Watch", callback_data=f"pause_watch:{watch_id}"),
+        ]
+    ])
 
 
 async def _send_chunked(update: Update, text: str):
@@ -105,21 +117,34 @@ async def _create_watch_for_user(
     user_id: int,
     intent: str,
     target_url: str,
+    protection: dict | None = None,
 ) -> bool:
-    """Infers schedule, re-checks watch capacity, and inserts the watch safely."""
-    await update.message.reply_text("Configuring dynamic active windows based on target URL...")
-
-    schedule_info = await asyncio.to_thread(
-        extract_watch_parameters, f"Intent: {intent} URL: {target_url}"
-    ) or {}
+    """Infers schedule (only when needed), re-checks capacity, and inserts the watch safely."""
+    combined_text = f"{intent} {target_url}"
+    if has_schedule_cues(combined_text):
+        schedule_info = await asyncio.to_thread(
+            extract_watch_parameters, f"Intent: {intent} URL: {target_url}", target_url=target_url
+        ) or {}
+    else:
+        schedule_info = infer_default_schedule(target_url)
 
     tz = schedule_info.get("source_timezone")
     window_start = schedule_info.get("active_window_start")
     window_end = schedule_info.get("active_window_end")
+    protection_provider = protection.get("provider") if protection and protection.get("protected") else None
+    protection_status_code = protection.get("status_code") if protection and protection.get("protected") else None
 
     try:
         await asyncio.to_thread(
-            add_new_watch, user_id, intent, target_url, window_start, window_end, tz
+            add_new_watch,
+            user_id,
+            intent,
+            target_url,
+            window_start,
+            window_end,
+            tz,
+            protection_provider,
+            protection_status_code,
         )
     except ValueError as exc:
         err_text = str(exc)
@@ -127,7 +152,14 @@ async def _create_watch_for_user(
             await update.message.reply_text("You have reached your limit of active watches. Please pause one first.")
             return False
         try:
-            await asyncio.to_thread(add_new_watch, user_id, intent, target_url)
+            await asyncio.to_thread(
+                add_new_watch,
+                user_id,
+                intent,
+                target_url,
+                protection_provider=protection_provider,
+                protection_status_code=protection_status_code,
+            )
         except ValueError as fallback_exc:
             await update.message.reply_text(f"Could not save watch: {fallback_exc}")
             return False
@@ -135,10 +167,18 @@ async def _create_watch_for_user(
     trigger_daemon_wake()
     context.user_data.clear()
 
-    await update.message.reply_text(
+    reply = (
         "Link verified. I am now actively monitoring this URL for your intent in the background.\n\n"
         "You can close this chat. I will text you only when something meaningful happens."
     )
+    if protection and protection.get("protected"):
+        provider = protection.get("provider") or "WAF / Challenge"
+        warning_msg = protection.get("message") or (
+            "This site blocks bots and our dev is broke (₹0 proxy budget) — we'll try, may fail sometimes."
+        )
+        reply += f"\n\n⚠️ {provider}: {warning_msg}"
+
+    await update.message.reply_text(reply)
     return True
 
 
@@ -182,8 +222,6 @@ async def handle_intent(update: Update, context: ContextTypes.DEFAULT_TYPE):
     telegram_id = update.message.from_user.id
     raw_text = update.message.text
 
-    await update.message.reply_text("Analyzing your request...")
-
     user_id = await asyncio.to_thread(get_or_create_user, telegram_id)
     within_limit = await asyncio.to_thread(check_user_limit, user_id)
     if not within_limit:
@@ -197,34 +235,31 @@ async def handle_intent(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
 
     clean_intent = eval_result.get("formatted_intent")
-
     url_match = re.search(r"(https?://[^\s]+)", raw_text)
 
     if url_match:
         extracted_url = url_match.group(1)
-        await update.message.reply_text(f"Intent approved: '{clean_intent}'\nURL detected! Fast-tracking setup...")
-
-        ok, result = await asyncio.to_thread(check_url, extracted_url)
+        ok, result, protection = await asyncio.to_thread(check_url_with_protection, extracted_url)
         if not ok:
             await update.message.reply_text(f"{result}\n\nPlease reply with a valid URL to continue.")
             context.user_data["intent"] = clean_intent
             return WAITING_FOR_URL
 
-        await _create_watch_for_user(update, context, user_id, clean_intent, result)
+        await _create_watch_for_user(update, context, user_id, clean_intent, result, protection=protection)
         return ConversationHandler.END
 
     context.user_data["intent"] = clean_intent
 
     await update.message.reply_text(
         f"Intent approved: '{clean_intent}'\n\n"
-        "Since I am in V1 mode, please reply with the exact URL you want me to monitor."
+        "Please reply with the exact URL you want me to monitor."
     )
     return WAITING_FOR_URL
 
 
 async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Receives the URL from the user, infers the schedule, and locks it into the database."""
-    ok, result = await asyncio.to_thread(check_url, update.message.text)
+    """Receives the URL from the user, checks protection, and locks it into the database."""
+    ok, result, protection = await asyncio.to_thread(check_url_with_protection, update.message.text)
     if not ok:
         await update.message.reply_text(f"{result}\n\nSend a different link, or type /cancel to stop.")
         return WAITING_FOR_URL
@@ -234,8 +269,58 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     telegram_id = update.message.from_user.id
 
     user_id = await asyncio.to_thread(get_or_create_user, telegram_id)
-    await _create_watch_for_user(update, context, user_id, intent, target_url)
+    await _create_watch_for_user(update, context, user_id, intent, target_url, protection=protection)
     return ConversationHandler.END
+
+
+async def watch_checkin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handles 1-tap inline buttons (keep_watch:<id>, pause_watch:<id>) for 25-day check-ins."""
+    query = update.callback_query
+    if not query or not query.data:
+        return
+
+    parts = query.data.split(":", 1)
+    if len(parts) != 2:
+        await query.answer("Invalid action.", show_alert=False)
+        return
+
+    action, raw_id = parts
+    try:
+        watch_id = int(raw_id)
+    except ValueError:
+        await query.answer("Invalid watch ID.", show_alert=False)
+        return
+
+    telegram_id = query.from_user.id
+    user_id = await asyncio.to_thread(get_or_create_user, telegram_id)
+
+    if action == "keep_watch":
+        watches = await asyncio.to_thread(get_user_prompts, user_id)
+        watch = next((w for w in watches if w.get("id") == watch_id), None)
+        if not watch:
+            await query.answer("Watch not found.", show_alert=True)
+            return
+        if watch.get("is_active") != 1 and not await asyncio.to_thread(check_user_limit, user_id):
+            await query.answer("Active watch limit reached. Pause another watch first.", show_alert=True)
+            return
+        ok = await asyncio.to_thread(confirm_watch_active, user_id, watch_id)
+        if ok:
+            trigger_daemon_wake()
+            await query.answer("Confirmed! Keeping watch active.")
+            await query.edit_message_reply_markup(reply_markup=None)
+            await query.message.reply_text(f"Watch #{watch_id} confirmed active for another 25 days.")
+        else:
+            await query.answer("Could not confirm watch.", show_alert=True)
+    elif action == "pause_watch":
+        ok = await asyncio.to_thread(pause_prompt, user_id, watch_id)
+        if ok:
+            await query.answer("Watch paused.")
+            await query.edit_message_reply_markup(reply_markup=None)
+            await query.message.reply_text(f"Watch #{watch_id} has been paused.")
+        else:
+            await query.answer("Could not pause watch.", show_alert=True)
+    else:
+        await query.answer("Unknown action.", show_alert=False)
 
 
 async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -492,6 +577,7 @@ def main():
     )
 
     app.add_handler(conv_handler)
+    app.add_handler(CallbackQueryHandler(watch_checkin_callback, pattern=r"^(keep_watch|pause_watch):\d+$"))
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("cancel", cancel_command))
     app.add_handler(CommandHandler("scan", scan_command))

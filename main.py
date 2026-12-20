@@ -3,6 +3,7 @@ Look Out - Core Engine Loop (Phase 4.1: Bugfixes & Stability)
 Event-driven scheduler that sleeps securely to preserve DB compute.
 """
 import datetime
+import json
 import os
 import smtplib
 import sys
@@ -19,25 +20,33 @@ if ROOT_DIR not in sys.path:
 
 import config
 from database.manager import (
+    auto_pause_expired_checkins,
     create_alert,
     get_due_prompts,
     get_latest_hash,
     get_next_scrape_deadline,
     get_previous_text,
+    get_stale_checkin_candidates,
     get_user_notification_settings,
     increment_failure,
+    mark_checkin_sent,
     pause_prompt,
     record_watch_check,
     reset_failure,
     save_scrape_history,
     update_next_scrape_time,
+    update_watch_protection,
 )
 from intelligence.evaluator import evaluate_diff, evaluate_first_scan
-from scraper.cleaner import sanitize_html
-from scraper.engine import fetch_html
+from scraper.cleaner import is_waf_challenge_html, sanitize_html
+from scraper.engine import fetch_html_with_status
 from utils.hasher import generate_hash
 
 FLAG_FILE = os.path.join(ROOT_DIR, "wake_daemon.flag")
+DEFAULT_PROTECTION_NOTE = (
+    "This site blocks bots and our dev is broke (₹0 proxy budget) — "
+    "we'll try, may fail sometimes."
+)
 
 
 def _parse_bool(val, default: bool = True) -> bool:
@@ -48,12 +57,18 @@ def _parse_bool(val, default: bool = True) -> bool:
     return str(val).strip().lower() in ("1", "true", "yes", "on")
 
 
-def send_telegram_message(chat_id: int, text: str) -> bool:
+def send_telegram_message(
+    chat_id: int,
+    text: str,
+    reply_markup: dict | None = None,
+) -> bool:
     """Pushes the LLM summary directly to the user's phone. Returns True if successful."""
     if not chat_id or not config.TELEGRAM_BOT_TOKEN:
         return False
     url = f"https://api.telegram.org/bot{config.TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {"chat_id": chat_id, "text": text}
+    if reply_markup is not None:
+        payload["reply_markup"] = json.dumps(reply_markup)
     try:
         response = requests.post(url, json=payload, timeout=10)
         response.raise_for_status()
@@ -146,8 +161,6 @@ def send_email_alert(to_email: str, subject: str, body: str) -> bool:
         return False
 
 
-
-
 def send_sms_alert(phone_number: str, text: str) -> bool:
     """Sends SMS alert via configured SMS webhook if user opted in."""
     if not phone_number:
@@ -171,8 +184,13 @@ def send_sms_alert(phone_number: str, text: str) -> bool:
         return False
 
 
-def dispatch_user_alerts(prompt: dict, plain_text: str, subject: str = "Look Out Alert",
-                         summary: str = None) -> bool:
+def dispatch_user_alerts(
+    prompt: dict,
+    plain_text: str,
+    subject: str = "Look Out Alert",
+    summary: str = None,
+    telegram_reply_markup: dict | None = None,
+) -> bool:
     """Dispatches alerts only to channels the user explicitly opted into and logs them."""
     prompt_id = prompt.get("id")
     user_id = prompt.get("user_id")
@@ -181,7 +199,7 @@ def dispatch_user_alerts(prompt: dict, plain_text: str, subject: str = "Look Out
     settings = get_user_notification_settings(user_id) if user_id else None
 
     if not settings:
-        sent = send_telegram_message(telegram_id, plain_text)
+        sent = send_telegram_message(telegram_id, plain_text, reply_markup=telegram_reply_markup)
         if user_id:
             create_alert(user_id, prompt_id, "telegram", alert_summary, sent)
         return sent
@@ -189,7 +207,7 @@ def dispatch_user_alerts(prompt: dict, plain_text: str, subject: str = "Look Out
     delivered = False
 
     if settings.get("telegram_enabled"):
-        sent = send_telegram_message(telegram_id, plain_text)
+        sent = send_telegram_message(telegram_id, plain_text, reply_markup=telegram_reply_markup)
         create_alert(user_id, prompt_id, "telegram", alert_summary, sent)
         if sent:
             delivered = True
@@ -207,7 +225,6 @@ def dispatch_user_alerts(prompt: dict, plain_text: str, subject: str = "Look Out
         print("  -> INFO: No alert channels enabled for this user.")
 
     return delivered
-
 
 
 def pause_prompt_in_db(prompt_id: int, user_id: int):
@@ -287,6 +304,55 @@ def interruptible_sleep(duration_seconds: float):
         time.sleep(min(2.0, remaining))
 
 
+def _run_stale_checkin_lifecycle():
+    """Sends 25-day 'Still Watching?' check-ins and auto-pauses expired grace windows."""
+    checkin_days = int(getattr(config, "STALE_CHECKIN_DAYS", 25))
+    grace_hours = int(getattr(config, "STALE_GRACE_HOURS", 48))
+
+    expired = auto_pause_expired_checkins()
+    for watch in expired:
+        watch_id = watch.get("id")
+        msg = (
+            f"Look Out Check-In Expired\n\n"
+            f"Watch #{watch_id} ('{watch.get('intent')}') was auto-paused after no confirmation "
+            f"within the {grace_hours}-hour grace window.\n\n"
+            f"URL: {watch.get('target_url')}\n"
+            f"Use /resume {watch_id} or Keep Watching in the web UI to restart."
+        )
+        dispatch_user_alerts(
+            watch,
+            msg,
+            subject="Look Out: Watch Auto-Paused After Check-In",
+            summary="Auto-paused after unanswered 25-day check-in.",
+        )
+
+    candidates = get_stale_checkin_candidates(checkin_days=checkin_days)
+    for watch in candidates:
+        watch_id = watch.get("id")
+        keyboard = {
+            "inline_keyboard": [[
+                {"text": "Keep Watching", "callback_data": f"keep_watch:{watch_id}"},
+                {"text": "Pause Watch", "callback_data": f"pause_watch:{watch_id}"},
+            ]]
+        }
+        msg = (
+            f"Still Watching? (25-Day Check-In)\n\n"
+            f"Watch #{watch_id}: {watch.get('intent')}\n"
+            f"URL: {watch.get('target_url')}\n\n"
+            f"Reply with Keep Watching or Pause Watch within {grace_hours} hours, "
+            f"or this watch will auto-pause to save compute."
+        )
+        sent = dispatch_user_alerts(
+            watch,
+            msg,
+            subject="Look Out: Still Watching Check-In",
+            summary="25-day still-watching check-in sent.",
+            telegram_reply_markup=keyboard,
+        )
+        if sent:
+            mark_checkin_sent(watch_id, grace_hours=grace_hours)
+
+
 def process_prompt(prompt) -> str:
     """Handles the scrape, diff, and evaluation for a single active watch. Returns check status."""
     prompt_id = prompt["id"]
@@ -296,30 +362,54 @@ def process_prompt(prompt) -> str:
 
     print(f"\n[Prompt {prompt_id}] Intent: '{intent}'")
 
-    raw_html = fetch_html(target_url)
-    clean_text = sanitize_html(raw_html)
+    fetch_result = fetch_html_with_status(target_url)
+    raw_html = fetch_result.get("html") or ""
+    outcome = fetch_result.get("outcome") or "error"
+    status_code = fetch_result.get("status_code")
+
+    is_waf_outcome = outcome == "waf_blocked" or is_waf_challenge_html(raw_html)
+    clean_text = sanitize_html(raw_html, skip_on_waf=True)
+
+    if is_waf_outcome:
+        provider = prompt.get("protection_provider") or "WAF / Challenge"
+        try:
+            update_watch_protection(prompt_id, provider=provider, status_code=status_code)
+        except Exception:
+            pass
 
     if not clean_text:
-        print("  -> ERROR: Failed to extract text.")
+        print(f"  -> ERROR: Failed to extract text (outcome={outcome}, status={status_code}).")
 
         fail_count = increment_failure(prompt_id)
         print(f"  -> Consecutive failures for Watch {prompt_id}: {fail_count}/3")
 
         if fail_count >= 3:
             print("  -> [!!!] CIRCUIT BREAKER TRIPPED. Pausing watch.")
-            msg = (
-                f"Look Out Alert\n\n"
-                f"I couldn't read your target page the last 3 times I checked it. "
-                f"The site might be blocking me or permanently offline.\n\n"
-                f"URL: {target_url}\n\n"
-                f"This watch has been paused. Use /resume {prompt_id} if you want me to try again later."
-            )
-            dispatch_user_alerts(prompt, msg, subject="Look Out: Watch Paused After Failures",
-                                 summary="Watch auto-paused after 3 consecutive fetch failures.")
-            pause_prompt_in_db(prompt_id, user_id=user_id)
-            return "paused_error"
+            if is_waf_outcome:
+                provider = prompt.get("protection_provider") or "WAF / Challenge"
+                msg = (
+                    f"Look Out Alert (Bot Block / WAF)\n\n"
+                    f"I hit bot protection ({provider}) 3 times in a row on this page.\n"
+                    f"{DEFAULT_PROTECTION_NOTE}\n\n"
+                    f"URL: {target_url}\n\n"
+                    f"This watch has been paused. Use /resume {prompt_id} to retry later."
+                )
+                summary = f"Auto-paused after 3 consecutive bot/WAF blocks ({provider})."
+            else:
+                msg = (
+                    f"Look Out Alert\n\n"
+                    f"I couldn't read your target page the last 3 times I checked it. "
+                    f"The site might be blocking me or permanently offline.\n\n"
+                    f"URL: {target_url}\n\n"
+                    f"This watch has been paused. Use /resume {prompt_id} if you want me to try again later."
+                )
+                summary = "Watch auto-paused after 3 consecutive fetch failures."
 
-        return "error"
+            dispatch_user_alerts(prompt, msg, subject="Look Out: Watch Paused After Failures", summary=summary)
+            pause_prompt_in_db(prompt_id, user_id=user_id)
+            return "waf_paused" if is_waf_outcome else "paused_error"
+
+        return "waf_blocked" if is_waf_outcome else "error"
 
     current_hash = generate_hash(clean_text)
     last_hash = get_latest_hash(prompt_id)
@@ -352,8 +442,9 @@ def process_prompt(prompt) -> str:
                 f"This watch has been auto-paused."
             )
 
-            msg_sent = dispatch_user_alerts(prompt, message_body, subject="Look Out: Target Found",
-                                            summary=summary)
+            msg_sent = dispatch_user_alerts(
+                prompt, message_body, subject="Look Out: Target Found", summary=summary
+            )
 
             if msg_sent:
                 reset_failure(prompt_id)
@@ -390,8 +481,12 @@ def process_prompt(prompt) -> str:
                 f"URL: {target_url}\n\n"
                 f"This watch has been paused. Use /resume {prompt_id} if you want me to try again later."
             )
-            dispatch_user_alerts(prompt, msg, subject="Look Out: Watch Paused After Failures",
-                                 summary="Watch auto-paused after repeated content drop-off.")
+            dispatch_user_alerts(
+                prompt,
+                msg,
+                subject="Look Out: Watch Paused After Failures",
+                summary="Watch auto-paused after repeated content drop-off.",
+            )
             pause_prompt_in_db(prompt_id, user_id=user_id)
             return "paused_drop"
 
@@ -414,8 +509,9 @@ def process_prompt(prompt) -> str:
             f"Summary: {summary}\n\n"
             f"This watch has been auto-paused."
         )
-        msg_sent = dispatch_user_alerts(prompt, message_body, subject="Look Out: Meaningful Change Detected",
-                                        summary=summary)
+        msg_sent = dispatch_user_alerts(
+            prompt, message_body, subject="Look Out: Meaningful Change Detected", summary=summary
+        )
 
         if msg_sent:
             reset_failure(prompt_id)
@@ -444,6 +540,7 @@ def run_daemon():
 
     while True:
         try:
+            _run_stale_checkin_lifecycle()
             due_prompts = get_due_prompts()
 
             for prompt in due_prompts:
@@ -454,6 +551,10 @@ def run_daemon():
                     print(f"  -> Critical Error processing prompt {prompt['id']}: {process_error}")
                     record_watch_check(prompt["id"], status="error", scraped=False)
                     status = "error"
+
+                if status in ("paused_error", "paused_drop", "waf_paused", "triggered_paused"):
+                    print(f"  -> Watch {prompt['id']} paused ({status}); skipping next scrape reschedule.")
+                    continue
 
                 next_time = calculate_next_scrape_time(
                     prompt["source_timezone"],

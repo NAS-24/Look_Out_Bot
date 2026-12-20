@@ -15,6 +15,8 @@ DEFAULT_OTP_TTL_MINUTES = 10
 DEFAULT_OTP_MAX_ATTEMPTS = 5
 DEFAULT_SESSION_TTL_DAYS = 30
 DEFAULT_TELEGRAM_LINK_TTL_MINUTES = 15
+DEFAULT_STALE_CHECKIN_DAYS = 25
+DEFAULT_STALE_GRACE_HOURS = 48
 
 
 def get_connection():
@@ -225,6 +227,11 @@ def init_db():
                 last_checked_at TIMESTAMP,
                 last_status TEXT,
                 consecutive_failures INTEGER DEFAULT 0,
+                protection_provider TEXT,
+                protection_status_code INTEGER,
+                last_confirmed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                checkin_sent_at TIMESTAMP,
+                checkin_expires_at TIMESTAMP,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
@@ -233,6 +240,17 @@ def init_db():
             ALTER TABLE prompts ADD COLUMN IF NOT EXISTS last_scraped_at TIMESTAMP;
             ALTER TABLE prompts ADD COLUMN IF NOT EXISTS last_checked_at TIMESTAMP;
             ALTER TABLE prompts ADD COLUMN IF NOT EXISTS last_status TEXT;
+            ALTER TABLE prompts ADD COLUMN IF NOT EXISTS protection_provider TEXT;
+            ALTER TABLE prompts ADD COLUMN IF NOT EXISTS protection_status_code INTEGER;
+            ALTER TABLE prompts ADD COLUMN IF NOT EXISTS last_confirmed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
+            ALTER TABLE prompts ADD COLUMN IF NOT EXISTS checkin_sent_at TIMESTAMP;
+            ALTER TABLE prompts ADD COLUMN IF NOT EXISTS checkin_expires_at TIMESTAMP;
+        """)
+
+        cursor.execute("""
+            UPDATE prompts
+            SET last_confirmed_at = COALESCE(last_confirmed_at, last_scraped_at, created_at, CURRENT_TIMESTAMP)
+            WHERE last_confirmed_at IS NULL;
         """)
 
         cursor.execute("""
@@ -783,6 +801,25 @@ def update_next_scrape_time(prompt_id: int, next_scrape_at, status: str = "check
         conn.close()
 
 
+def update_watch_protection(prompt_id: int, provider: str | None, status_code: int | None):
+    """Persists passive WAF/bot protection metadata for a watch."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE prompts
+            SET protection_provider = %s,
+                protection_status_code = %s
+            WHERE id = %s
+        """, (provider, status_code, prompt_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def trigger_watch_now(user_id: int, prompt_id: int) -> bool:
     """Marks a watch due immediately for manual trigger ('Scan Now')."""
     conn = get_connection()
@@ -834,7 +871,9 @@ def update_watch_schedule(user_id: int, prompt_id: int, active_window_start=None
 
 def add_new_watch(user_id: int, intent: str, target_url: str,
                   active_window_start=None, active_window_end=None,
-                  source_timezone=None):
+                  source_timezone=None,
+                  protection_provider: str | None = None,
+                  protection_status_code: int | None = None):
     """Atomically checks active watch capacity and inserts a new active watch."""
     norm_start = _normalize_time_value(active_window_start, "active_window_start")
     norm_end = _normalize_time_value(active_window_end, "active_window_end")
@@ -861,15 +900,140 @@ def add_new_watch(user_id: int, intent: str, target_url: str,
 
         cursor.execute("""
             INSERT INTO prompts (user_id, intent, target_url, is_active,
-                                 active_window_start, active_window_end, source_timezone, next_scrape_at, consecutive_failures)
-            VALUES (%s, %s, %s, 1, %s, %s, %s, CURRENT_TIMESTAMP, 0)
+                                 active_window_start, active_window_end, source_timezone,
+                                 next_scrape_at, consecutive_failures,
+                                 protection_provider, protection_status_code,
+                                 last_confirmed_at)
+            VALUES (%s, %s, %s, 1, %s, %s, %s, CURRENT_TIMESTAMP, 0, %s, %s, CURRENT_TIMESTAMP)
             RETURNING id
-        """, (user_id, intent, target_url, norm_start, norm_end, norm_tz))
+        """, (
+            user_id, intent, target_url, norm_start, norm_end, norm_tz,
+            protection_provider, protection_status_code
+        ))
         row = cursor.fetchone()
         conn.commit()
         if not row:
             raise RuntimeError("Failed to insert new watch.")
         return row[0]
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+# --- 25-DAY "STILL WATCHING?" LIFECYCLE FUNCTIONS ---
+
+def get_stale_checkin_candidates(stale_days: int = DEFAULT_STALE_CHECKIN_DAYS):
+    """Fetches active watches that have not been confirmed within stale_days and have no pending check-in."""
+    cutoff = _utc_now_naive() - datetime.timedelta(days=stale_days)
+    conn = get_connection()
+    try:
+        cursor = conn.cursor(cursor_factory=RealDictCursor)
+        cursor.execute("""
+            SELECT p.id, p.user_id, p.intent, p.target_url,
+                   p.last_confirmed_at, p.checkin_sent_at, p.checkin_expires_at,
+                   u.email, u.email_enabled, u.telegram_id, u.telegram_enabled
+            FROM prompts p
+            JOIN users u ON p.user_id = u.id
+            WHERE p.is_active = 1
+              AND p.checkin_sent_at IS NULL
+              AND COALESCE(p.last_confirmed_at, p.created_at) <= %s
+        """, (cutoff,))
+        rows = cursor.fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def mark_checkin_sent(prompt_id: int, grace_hours: int = DEFAULT_STALE_GRACE_HOURS):
+    """Marks a 25-day check-in prompt as sent and sets its 48-hour grace expiry."""
+    now = _utc_now_naive()
+    expires_at = now + datetime.timedelta(hours=grace_hours)
+    conn = get_connection()
+    try:
+        cursor = conn.cursor(cursor_factory=RealDictCursor)
+        cursor.execute("""
+            UPDATE prompts
+            SET checkin_sent_at = %s,
+                checkin_expires_at = %s
+            WHERE id = %s
+            RETURNING id, checkin_sent_at, checkin_expires_at
+        """, (now, expires_at, prompt_id))
+        row = cursor.fetchone()
+        conn.commit()
+        return dict(row) if row else None
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def get_expired_checkin_prompts():
+    """Fetches active watches whose 48-hour check-in grace window has expired without confirmation."""
+    now = _utc_now_naive()
+    conn = get_connection()
+    try:
+        cursor = conn.cursor(cursor_factory=RealDictCursor)
+        cursor.execute("""
+            SELECT p.id, p.user_id, p.intent, p.target_url,
+                   p.checkin_sent_at, p.checkin_expires_at,
+                   u.email, u.email_enabled, u.telegram_id, u.telegram_enabled
+            FROM prompts p
+            JOIN users u ON p.user_id = u.id
+            WHERE p.is_active = 1
+              AND p.checkin_sent_at IS NOT NULL
+              AND p.checkin_expires_at IS NOT NULL
+              AND p.checkin_expires_at <= %s
+        """, (now,))
+        rows = cursor.fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def confirm_watch_active(user_id: int, prompt_id: int) -> bool:
+    """Confirms the user is still watching, clears pending check-in timestamps, and resets failures."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE prompts
+            SET is_active = 1,
+                last_confirmed_at = CURRENT_TIMESTAMP,
+                checkin_sent_at = NULL,
+                checkin_expires_at = NULL,
+                consecutive_failures = 0,
+                next_scrape_at = CURRENT_TIMESTAMP
+            WHERE id = %s AND user_id = %s
+        """, (prompt_id, user_id))
+        rows_affected = cursor.rowcount
+        conn.commit()
+        return rows_affected > 0
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def auto_pause_stale_watch(prompt_id: int, status: str = "auto_paused_stale") -> bool:
+    """Auto-pauses an unanswered stale watch after the grace window expires."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE prompts
+            SET is_active = 0,
+                last_status = %s,
+                checkin_sent_at = NULL,
+                checkin_expires_at = NULL
+            WHERE id = %s AND is_active = 1
+        """, (status, prompt_id))
+        rows_affected = cursor.rowcount
+        conn.commit()
+        return rows_affected > 0
     except Exception:
         conn.rollback()
         raise
@@ -1086,7 +1250,7 @@ def pause_prompt(user_id: int, prompt_id: int) -> bool:
 
 
 def get_user_prompts(user_id: int):
-    """Fetches all prompts (active and paused) with timing, check status, and baseline info."""
+    """Fetches all prompts (active and paused) with timing, check status, protection, and baseline info."""
     conn = get_connection()
     try:
         cursor = conn.cursor(cursor_factory=RealDictCursor)
@@ -1094,7 +1258,9 @@ def get_user_prompts(user_id: int):
             SELECT p.id, p.intent, p.target_url, p.is_active,
                    p.active_window_start, p.active_window_end, p.source_timezone,
                    p.next_scrape_at, p.last_scraped_at, p.last_checked_at, p.last_status,
-                   p.consecutive_failures, p.created_at,
+                   p.consecutive_failures, p.protection_provider, p.protection_status_code,
+                   p.last_confirmed_at, p.checkin_sent_at, p.checkin_expires_at,
+                   p.created_at,
                    (
                        SELECT sh.sanitized_text
                        FROM scrape_history sh
@@ -1125,7 +1291,7 @@ def get_user_prompts(user_id: int):
 
 
 def resume_prompt(user_id: int, prompt_id: int) -> bool:
-    """Sets a specific watch to active. Returns True if successful."""
+    """Sets a specific watch to active, refreshes confirmation, and clears pending check-ins."""
     conn = get_connection()
     try:
         cursor = conn.cursor()
@@ -1133,6 +1299,9 @@ def resume_prompt(user_id: int, prompt_id: int) -> bool:
             UPDATE prompts
             SET is_active = 1,
                 consecutive_failures = 0,
+                last_confirmed_at = CURRENT_TIMESTAMP,
+                checkin_sent_at = NULL,
+                checkin_expires_at = NULL,
                 next_scrape_at = CURRENT_TIMESTAMP
             WHERE id = %s AND user_id = %s
         """, (prompt_id, user_id))
@@ -1279,7 +1448,6 @@ def update_user_notification_settings(user_id: int,
         raise
     finally:
         conn.close()
-
 
 
 def create_issue_report(user_id: int, category: str, message: str, prompt_id: int = None):
